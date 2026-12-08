@@ -15,7 +15,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             build-essential libncurses-dev bison flex libssl-dev libelf-dev \
-            bc wget cpio gzip xorriso grub-common grub-pc-bin mtools
+            bc wget cpio gzip xorriso grub-common grub-pc-bin mtools \
+            texinfo
 
       - name: Download Linux 6.0 source
         run: |
@@ -36,44 +37,6 @@ jobs:
           cd linux-6.0
           make -j$(nproc) bzImage
 
-      - name: Create fos shell scripts
-        run: |
-          mkdir -p rootfs/usr/bin
-
-          cat > rootfs/usr/bin/calc.sh << 'EOF'
-#!/bin/sh
-echo "calc.sh (fos)"
-printf "Enter expression (e.g., 2+2): "
-read expr
-echo "Result: $(($expr))"
-EOF
-
-          cat > rootfs/usr/bin/time.sh << 'EOF'
-#!/bin/sh
-echo "Current time and date:"
-date
-EOF
-
-          cat > rootfs/usr/bin/hello.sh << 'EOF'
-#!/bin/sh
-echo "Hello from fos"
-EOF
-
-          cat > rootfs/usr/bin/osinfo.sh << 'EOF'
-#!/bin/sh
-echo "fos"
-echo "Kernel: $(uname -r)"
-echo "Architecture: $(uname -m)"
-EOF
-
-          cat > rootfs/usr/bin/exit.sh << 'EOF'
-#!/bin/sh
-echo "Exiting fos shell..."
-exit 0
-EOF
-
-          chmod +x rootfs/usr/bin/*.sh
-
       - name: Build BusyBox (static)
         run: |
           wget -q https://busybox.net/downloads/busybox-1.36.1.tar.bz2
@@ -84,30 +47,41 @@ EOF
           make -j$(nproc)
           make install
           cd ..
-          mkdir -p rootfs/{bin,sbin,etc,proc,sys,dev,tmp,root,home,usr/sbin}
+          mkdir -p rootfs/{bin,sbin,etc,proc,sys,dev,tmp,root,home,usr/bin,usr/sbin}
           cp -a busybox-1.36.1/_install/* rootfs/
+
+      - name: Build bash (static)
+        run: |
+          wget -q https://ftp.gnu.org/gnu/bash/bash-5.2.tar.gz
+          tar -xf bash-5.2.tar.gz
+          cd bash-5.2
+          ./configure --enable-static-link --without-bash-malloc \
+            --disable-nls --prefix=/usr
+          make -j$(nproc)
+          cp bash ../rootfs/bin/bash
+          cd ..
+          chmod +x rootfs/bin/bash
+
+      - name: Create fos shell scripts
+        run: |
+          mkdir -p rootfs/usr/bin
+
+          printf '#!/bin/sh\necho "calc (fos)"\nprintf "Enter expression (e.g., 2+2): "\nread expr\necho "Result: $(($expr))"\n' > rootfs/usr/bin/calc
+
+          printf '#!/bin/sh\necho "Current time and date:"\ndate\n' > rootfs/usr/bin/time
+
+          printf '#!/bin/sh\necho "Hello from fos"\n' > rootfs/usr/bin/hello
+
+          printf '#!/bin/sh\necho "fos"\necho "Kernel: $(uname -r)"\necho "Architecture: $(uname -m)"\necho "Shell: $SHELL"\n' > rootfs/usr/bin/osinfo
+
+          printf '#!/bin/sh\necho "Exiting fos shell..."\nexit 0\n' > rootfs/usr/bin/exit
+
+          chmod +x rootfs/usr/bin/calc rootfs/usr/bin/time rootfs/usr/bin/hello \
+                   rootfs/usr/bin/osinfo rootfs/usr/bin/exit
 
       - name: Create init script
         run: |
-          cat > rootfs/init << 'EOF'
-#!/bin/sh
-mount -t proc none /proc
-mount -t sysfs none /sys
-mount -t devtmpfs devtmpfs /dev
-
-clear 2>/dev/null || true
-echo ""
-echo "========================================"
-echo "  Welcome to fos"
-echo "  Linux 6.0 | Type 'sh' for shell"
-echo "========================================"
-echo ""
-echo "Available commands:"
-echo "  calc.sh  time.sh  hello.sh  osinfo.sh  exit.sh"
-echo ""
-
-exec /bin/sh
-EOF
+          printf '#!/bin/sh\nmount -t proc none /proc\nmount -t sysfs none /sys\nmount -t devtmpfs devtmpfs /dev\nclear 2>/dev/null || true\necho ""\necho "========================================"\necho "  Welcome to fos"\necho "  Linux 6.0 | bash / sh"\necho "========================================"\necho ""\necho "Commands: calc  time  hello  osinfo  exit"\necho "Shells:   bash  sh"\necho ""\nif [ -x /bin/bash ]; then\n  exec /bin/bash\nelse\n  exec /bin/sh\nfi\n' > rootfs/init
           chmod +x rootfs/init
 
       - name: Pack initramfs
@@ -122,15 +96,7 @@ EOF
           cp linux-6.0/arch/x86/boot/bzImage iso/boot/vmlinuz-6.0-fos
           cp initramfs.cpio.gz iso/boot/
 
-          cat > iso/boot/grub/grub.cfg << 'EOF'
-set default=0
-set timeout=5
-
-menuentry "fos (Linux 6.0)" {
-    linux /boot/vmlinuz-6.0-fos
-    initrd /boot/initramfs.cpio.gz
-}
-EOF
+          printf 'set default=0\nset timeout=5\n\nmenuentry "fos (Linux 6.0)" {\n    linux /boot/vmlinuz-6.0-fos\n    initrd /boot/initramfs.cpio.gz\n}\n' > iso/boot/grub/grub.cfg
 
           grub-mkrescue -o fos.iso iso/
 
