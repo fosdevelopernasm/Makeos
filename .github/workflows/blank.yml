@@ -1,4 +1,4 @@
-name: FOS Build
+name: Build fos ISO
 
 on:
   push:
@@ -6,120 +6,136 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    container:
-      image: archlinux:latest
-      options: --privileged
+  build-fos:
+    runs-on: ubuntu-22.04
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install deps
+      - name: Install build dependencies
         run: |
-          pacman -Syu --noconfirm
-          pacman -S --noconfirm --needed archiso python sudo squashfs-tools git
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential libncurses-dev bison flex libssl-dev libelf-dev \
+            bc wget cpio gzip xorriso grub-common grub-pc-bin mtools
 
-      - name: Generate project
+      - name: Download Linux 6.0 source
         run: |
-          set -euo pipefail
-          mkdir -p app
+          wget -q https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.0.tar.xz
+          tar -xf linux-6.0.tar.xz
 
-          # ---------- менеджер пакетов app ----------
-          cat > app/app <<'PYEOF'
-          #!/usr/bin/env python3
-          import sys, os
-          VERSION="0.1.0"; NAME="app"
-          def usage():
-              print(f"""{NAME} {VERSION} — менеджер пакетов FOS
-            app install <пакет>    установить
-            app remove <пакет>     удалить
-            app update             обновить систему
-            app search <запрос>    поиск
-            app info <пакет>       инфо
-            app list               установленные
-            app clean              очистить кэш
-            app version            версия""")
-          def main():
-              if len(sys.argv)<2: usage(); return
-              c=sys.argv[1]; a=" ".join(sys.argv[2:])
-              m={"install":f"sudo pacman -S --noconfirm {a}","remove":f"sudo pacman -Rns --noconfirm {a}",
-                 "update":"sudo pacman -Syu --noconfirm","search":f"pacman -Ss {a}","info":f"pacman -Si {a}",
-                 "list":"pacman -Q","clean":"sudo pacman -Sc --noconfirm"}
-              if c=="version": print(f"{NAME} {VERSION}")
-              elif c in m: os.system(m[c])
-              else: usage()
-          if __name__=="__main__": main()
-          PYEOF
-          chmod +x app/app
-          # убрать отступы от heredoc в yml
-          sed -i 's/^          //' app/app
-
-      - name: Build ISO
+      - name: Configure kernel (minimal)
         run: |
-          set -euo pipefail
-          ISO_NAME="fos"
-          PROFILE="$PWD/profile"
-          rm -rf "$PROFILE"; mkdir -p "$PROFILE"
-          cp -r /usr/share/archiso/configs/releng/* "$PROFILE/"
-          sed -i "s/iso_name=.*/iso_name=\"${ISO_NAME}\"/" "$PROFILE/profiledef.sh"
-          sed -i "s/iso_label=.*/iso_label=\"FOS_$(date +%Y%m)\"/" "$PROFILE/profiledef.sh"
+          cd linux-6.0
+          make defconfig
+          scripts/config --disable MODULE_SIG
+          scripts/config --disable SYSTEM_TRUSTED_KEYRING
+          scripts/config --disable DEBUG_INFO
+          make olddefconfig
 
-          cat >> "$PROFILE/packages.x86_64" <<'PKG'
-          xfce4
-          xfce4-goodies
-          lightdm
-          lightdm-gtk-greeter
-          networkmanager
-          network-manager-applet
-          firefox
-          nano
-          vim
-          fastfetch
-          python
-          PKG
-          sed -i 's/^          //' "$PROFILE/packages.x86_64"
+      - name: Compile kernel
+        run: |
+          cd linux-6.0
+          make -j$(nproc) bzImage
 
-          mkdir -p "$PROFILE/airootfs/usr/local/bin" "$PROFILE/airootfs/etc"
-          cp app/app "$PROFILE/airootfs/usr/local/bin/app"
-          chmod +x "$PROFILE/airootfs/usr/local/bin/app"
+      - name: Create fos shell scripts
+        run: |
+          mkdir -p rootfs/usr/bin
 
-          cat > "$PROFILE/airootfs/etc/os-release" <<'OSREL'
-          NAME="FOS"
-          PRETTY_NAME="FOS (Fast OS) Linux"
-          ID=fos
-          ID_LIKE=arch
-          VERSION="1.0 (Rolling)"
-          HOME_URL="https://github.com/user/fos"
-          OSREL
-          sed -i 's/^          //' "$PROFILE/airootfs/etc/os-release"
+          cat > rootfs/usr/bin/calc.sh << 'EOF'
+#!/bin/sh
+echo "calc.sh (fos)"
+printf "Enter expression (e.g., 2+2): "
+read expr
+echo "Result: $(($expr))"
+EOF
 
-          mkdir -p "$PROFILE/airootfs/etc/systemd/system/display-manager.service.d"
-          cat > "$PROFILE/airootfs/etc/systemd/system/display-manager.service.d/override.conf" <<'DM'
-          [Service]
-          ExecStart=
-          ExecStart=/usr/bin/lightdm
-          DM
-          sed -i 's/^          //' "$PROFILE/airootfs/etc/systemd/system/display-manager.service.d/override.conf"
+          cat > rootfs/usr/bin/time.sh << 'EOF'
+#!/bin/sh
+echo "Current time and date:"
+date
+EOF
 
-          mkdir -p "$PROFILE/airootfs/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml"
-          cat > "$PROFILE/airootfs/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml" <<'XS'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <channel name="xsettings" version="1.0">
-            <property name="Net" type="empty">
-              <property name="ThemeName" type="string" value="Adwaita-dark"/>
-              <property name="IconThemeName" type="string" value="Papirus-Dark"/>
-            </property>
-          </channel>
-          XS
-          sed -i 's/^          //' "$PROFILE/airootfs/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml"
+          cat > rootfs/usr/bin/hello.sh << 'EOF'
+#!/bin/sh
+echo "Hello from fos"
+EOF
 
-          mkarchiso -v -w /tmp/fos-work -o "$PWD/out" "$PROFILE"
+          cat > rootfs/usr/bin/osinfo.sh << 'EOF'
+#!/bin/sh
+echo "fos"
+echo "Kernel: $(uname -r)"
+echo "Architecture: $(uname -m)"
+EOF
 
-      - name: Upload ISO
+          cat > rootfs/usr/bin/exit.sh << 'EOF'
+#!/bin/sh
+echo "Exiting fos shell..."
+exit 0
+EOF
+
+          chmod +x rootfs/usr/bin/*.sh
+
+      - name: Build BusyBox (static)
+        run: |
+          wget -q https://busybox.net/downloads/busybox-1.36.1.tar.bz2
+          tar -xf busybox-1.36.1.tar.bz2
+          cd busybox-1.36.1
+          make defconfig
+          sed -i 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' .config
+          make -j$(nproc)
+          make install
+          cd ..
+          mkdir -p rootfs/{bin,sbin,etc,proc,sys,dev,tmp,root,home,usr/sbin}
+          cp -a busybox-1.36.1/_install/* rootfs/
+
+      - name: Create init script
+        run: |
+          cat > rootfs/init << 'EOF'
+#!/bin/sh
+mount -t proc none /proc
+mount -t sysfs none /sys
+mount -t devtmpfs devtmpfs /dev
+
+clear 2>/dev/null || true
+echo ""
+echo "========================================"
+echo "  Welcome to fos"
+echo "  Linux 6.0 | Type 'sh' for shell"
+echo "========================================"
+echo ""
+echo "Available commands:"
+echo "  calc.sh  time.sh  hello.sh  osinfo.sh  exit.sh"
+echo ""
+
+exec /bin/sh
+EOF
+          chmod +x rootfs/init
+
+      - name: Pack initramfs
+        run: |
+          cd rootfs
+          find . | cpio -o -H newc | gzip -9 > ../initramfs.cpio.gz
+          cd ..
+
+      - name: Build ISO with GRUB
+        run: |
+          mkdir -p iso/boot/grub
+          cp linux-6.0/arch/x86/boot/bzImage iso/boot/vmlinuz-6.0-fos
+          cp initramfs.cpio.gz iso/boot/
+
+          cat > iso/boot/grub/grub.cfg << 'EOF'
+set default=0
+set timeout=5
+
+menuentry "fos (Linux 6.0)" {
+    linux /boot/vmlinuz-6.0-fos
+    initrd /boot/initramfs.cpio.gz
+}
+EOF
+
+          grub-mkrescue -o fos.iso iso/
+
+      - name: Upload ISO artifact
         uses: actions/upload-artifact@v4
         with:
           name: fos-iso
-          path: out/*.iso
-          retention-days: 7
+          path: fos.iso
