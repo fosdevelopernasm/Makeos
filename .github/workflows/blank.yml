@@ -7,7 +7,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
@@ -21,11 +21,11 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools ndk;26.1.10909125'
 
-      - name: Install NDK
-        run: |
-          sdkmanager --install "ndk;26.1.10909125"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.1.10909125" >> $GITHUB_ENV
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Create project files
         run: |
@@ -48,6 +48,12 @@ jobs:
           plugins {
               id 'com.android.application' version '8.2.2' apply false
           }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
           EOF
 
           cat > app/build.gradle <<'EOF'
@@ -357,6 +363,7 @@ jobs:
           #include <unistd.h>
           #include <sys/uio.h>
           #include <fcntl.h>
+          #include <pthread.h>
 
           #define TAG "BulbaDLC"
           #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -500,8 +507,10 @@ jobs:
                   OFF_PC_PHOTON       = resolve_field("PlayerController", f_photon, 2);
                   OFF_MC_POSITION     = resolve_with_fallback("MovementController", f_pos, 3, FALLBACK_MC_POSITION);
                   OFF_PP_NAME         = resolve_field("PhotonPlayer", f_name, 3);
-                  OFF_DICT_ENTRIES    = resolve_with_fallback("Dictionary", (const char*[]){"entries"}, 1, FALLBACK_DICT_ENTRIES);
-                  OFF_DICT_COUNT      = resolve_with_fallback("Dictionary", (const char*[]){"count"}, 1, FALLBACK_DICT_COUNT);
+                  const char* f_entries[] = {"entries"};
+                  const char* f_count[] = {"count"};
+                  OFF_DICT_ENTRIES    = resolve_with_fallback("Dictionary", f_entries, 1, FALLBACK_DICT_ENTRIES);
+                  OFF_DICT_COUNT      = resolve_with_fallback("Dictionary", f_count, 1, FALLBACK_DICT_COUNT);
                   ENTRY_STRIDE        = 0x18;
                   g_initialized = true;
                   LOGI("offsets: dict=0x%lx health=0x%lx mc=0x%lx team=0x%lx",
@@ -527,6 +536,13 @@ jobs:
                   uintptr_t entriesOff = OFF_DICT_ENTRIES ? OFF_DICT_ENTRIES : FALLBACK_DICT_ENTRIES;
                   uintptr_t healthOff = OFF_PC_HEALTH ? OFF_PC_HEALTH : FALLBACK_PC_HEALTH;
                   uintptr_t mcOff = OFF_PC_MOVEMENT ? OFF_PC_MOVEMENT : FALLBACK_PC_MOVEMENT;
+
+                  if (g_mem_fd < 0) {
+                      char mem_path[64];
+                      snprintf(mem_path, sizeof(mem_path), "/proc/%lu/mem", (unsigned long)g_pid);
+                      g_mem_fd = open(mem_path, O_RDONLY);
+                      if (g_mem_fd < 0) { free(buf); fclose(maps); return 0; }
+                  }
 
                   while (fgets(line, sizeof(line), maps)) {
                       if (!strstr(line, "rw-p")) continue;
@@ -701,9 +717,7 @@ jobs:
           EOF
 
       - name: Build APK
-        run: |
-          chmod +x gradlew || true
-          ./gradlew assembleDebug --no-daemon
+        run: gradle assembleDebug --no-daemon
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
