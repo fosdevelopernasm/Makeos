@@ -29,12 +29,6 @@ jobs:
         with:
           gradle-version: '8.5'
 
-      - name: Generate Gradle wrapper if missing
-        run: |
-          if [ ! -f gradlew ]; then
-            gradle wrapper --gradle-version 8.5
-          fi
-
       - name: Create project files
         run: |
           mkdir -p app/src/main/java/com/bulba/dlc
@@ -463,7 +457,6 @@ jobs:
               GLint g_colorLoc = -1;
               GLint g_resLoc = -1;
 
-              // Оффсеты (заполняются сканом или fallback)
               uintptr_t OFF_PM_PLAYERS_DICT = 0;
               uintptr_t OFF_PM_LOCAL_PLAYER = 0;
               uintptr_t OFF_PC_TEAM         = 0;
@@ -477,7 +470,6 @@ jobs:
               uintptr_t OFF_DICT_COUNT      = 0;
               uintptr_t ENTRY_STRIDE        = 0x18;
 
-              // Fallback-оффсеты (Unity-билд StandRise)
               constexpr uintptr_t FB_PM_PLAYERS_DICT = 0x20;
               constexpr uintptr_t FB_PC_TEAM         = 0x59;
               constexpr uintptr_t FB_PC_HEALTH       = 0x5C;
@@ -517,7 +509,6 @@ jobs:
                   return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
               }
 
-              // ============ Скан PlayerManager с перебором смещений ============
               uintptr_t scan_for_player_manager() {
                   char maps_path[64];
                   snprintf(maps_path, sizeof(maps_path), "/proc/%lu/maps", (unsigned long)g_pid);
@@ -536,7 +527,6 @@ jobs:
                       if (g_mem_fd < 0) { free(buf); fclose(maps); return 0; }
                   }
 
-                  // Диапазоны перебора
                   const uintptr_t dictRange[] = {0x10, 0x14, 0x18, 0x1C, 0x20, 0x24, 0x28, 0x2C, 0x30, 0x34, 0x38};
                   const uintptr_t countRange[] = {0x18, 0x1C, 0x20, 0x24, 0x28, 0x2C, 0x30};
                   const uintptr_t entriesRange[] = {0x10, 0x14, 0x18, 0x1C, 0x20, 0x24, 0x28};
@@ -625,7 +615,6 @@ jobs:
               }
 
               void resolve_all_offsets() {
-                  // Начинаем с fallback; скан уточнит
                   OFF_PM_PLAYERS_DICT = FB_PM_PLAYERS_DICT;
                   OFF_PM_LOCAL_PLAYER = 0;
                   OFF_PC_TEAM         = FB_PC_TEAM;
@@ -661,7 +650,6 @@ jobs:
                   return pm;
               }
 
-              // ============ Скан Camera ============
               bool looks_like_camera(uintptr_t addr) {
                   float nearClip = 0, farClip = 0, fov = 0;
                   if (!read_mem(addr + 0x0, &nearClip, 4)) return false;
@@ -770,7 +758,6 @@ jobs:
                   return true;
               }
 
-              // ============ GL ============
               const char* VS =
                   "attribute vec3 aPos;\n"
                   "attribute vec4 aColor;\n"
@@ -1029,6 +1016,13 @@ jobs:
               return g_enabled;
           }
           EOF
+
+      - name: Generate Gradle wrapper if missing
+        run: |
+          if [ ! -f gradlew ]; then
+            gradle wrapper --gradle-version 8.5
+          fi
+          chmod +x gradlew
 
       - name: Build APK
         run: ./gradlew assembleDebug --no-daemon
