@@ -1,107 +1,712 @@
-name: Build fos ISO
+name: Build Bulba DLC APK
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
-  build-fos:
-    runs-on: ubuntu-22.04
+  build:
+    runs-on: ubuntu-latest
 
     steps:
-      - name: Install build dependencies
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential libncurses-dev bison flex libssl-dev libelf-dev \
-            bc wget cpio gzip xorriso grub-common grub-pc-bin mtools \
-            texinfo
+          sdkmanager --install "ndk;26.1.10909125"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.1.10909125" >> $GITHUB_ENV
 
-      - name: Download Linux 6.0 source
+      - name: Create project files
         run: |
-          wget -q https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.0.tar.xz
-          tar -xf linux-6.0.tar.xz
+          mkdir -p app/src/main/java/com/bulba/dlc
+          mkdir -p app/src/main/jni
 
-      - name: Configure kernel (minimal)
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "BulbaDLC"
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.2.2' apply false
+          }
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.bulba.dlc'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.bulba.dlc"
+                  minSdk 23
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+                  ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
+              }
+              externalNativeBuild {
+                  cmake { path "src/main/jni/CMakeLists.txt"; version "3.22.1" }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          dependencies {
+              implementation 'androidx.appcompat:appcompat:1.6.1'
+              implementation 'com.google.android.material:material:1.11.0'
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>
+              <application android:allowBackup="false" android:label="Bulba DLC"
+                  android:theme="@style/Theme.MaterialComponents.DayNight.NoActionBar">
+                  <activity android:name=".BulbaDLC_all$KeyActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <activity android:name=".BulbaDLC_all$MainActivity" android:exported="false"/>
+                  <service android:name=".BulbaDLC_all$OverlayService" android:exported="false"/>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/bulba/dlc/BulbaDLC_all.java <<'EOF'
+          package com.bulba.dlc;
+
+          import android.app.ActivityManager;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.graphics.PixelFormat;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.IBinder;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.widget.*;
+          import androidx.annotation.Nullable;
+          import androidx.appcompat.app.AppCompatActivity;
+          import androidx.core.content.ContextCompat;
+          import java.util.List;
+
+          public class BulbaDLC_all {
+
+              public static class EspBridge {
+                  static { System.loadLibrary("esp_core"); }
+                  public static native void start();
+                  public static native void stop();
+                  public static native void setEnabled(boolean on);
+                  public static native void setLine(boolean on);
+                  public static native void setBox(boolean on);
+                  public static native boolean isEnabled();
+                  public static native void setGamePid(int pid);
+              }
+
+              public static class KeyActivity extends AppCompatActivity {
+                  private static final String EXPECTED = "bulba_dlc_standrise";
+                  @Override protected void onCreate(Bundle b) {
+                      super.onCreate(b);
+                      LinearLayout root = new LinearLayout(this);
+                      root.setOrientation(LinearLayout.VERTICAL);
+                      root.setGravity(Gravity.CENTER);
+                      root.setPadding(48,48,48,48);
+                      TextView label = new TextView(this);
+                      label.setText("key");
+                      label.setTextSize(22);
+                      root.addView(label);
+                      EditText input = new EditText(this);
+                      input.setHint("введи ключ");
+                      root.addView(input);
+                      Button btn = new Button(this);
+                      btn.setText("ВОЙТИ");
+                      btn.setOnClickListener(v -> {
+                          if (EXPECTED.equals(input.getText().toString().trim())) {
+                              startActivity(new Intent(this, MainActivity.class));
+                              finish();
+                          } else {
+                              Toast.makeText(this, "Неверный ключ", Toast.LENGTH_SHORT).show();
+                          }
+                      });
+                      root.addView(btn);
+                      setContentView(root);
+                  }
+              }
+
+              public static class MainActivity extends AppCompatActivity {
+                  @Override protected void onCreate(Bundle b) {
+                      super.onCreate(b);
+                      LinearLayout root = new LinearLayout(this);
+                      root.setOrientation(LinearLayout.VERTICAL);
+                      root.setGravity(Gravity.CENTER);
+                      root.setPadding(48,48,48,48);
+                      Button start = new Button(this);
+                      start.setText("СТАРТ 1");
+                      start.setOnClickListener(v -> {
+                          if (!Settings.canDrawOverlays(this)) {
+                              Toast.makeText(this, "Разреши оверлей", Toast.LENGTH_SHORT).show();
+                              startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                      Uri.parse("package:" + getPackageName())));
+                              return;
+                          }
+                          int pid = findGamePid();
+                          if (pid <= 0) {
+                              Toast.makeText(this, "StandLeo Lite не запущен", Toast.LENGTH_SHORT).show();
+                              return;
+                          }
+                          Intent svc = new Intent(this, OverlayService.class);
+                          svc.putExtra("game_pid", pid);
+                          ContextCompat.startForegroundService(this, svc);
+                          Toast.makeText(this, "Bulba DLC запущен (PID " + pid + ")", Toast.LENGTH_SHORT).show();
+                      });
+                      root.addView(start);
+                      setContentView(root);
+                  }
+
+                  private int findGamePid() {
+                      try {
+                          ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+                          List<ActivityManager.RunningAppProcessInfo> procs = am.getRunningAppProcesses();
+                          if (procs != null) {
+                              for (ActivityManager.RunningAppProcessInfo p : procs) {
+                                  String n = p.processName.toLowerCase();
+                                  if (n.contains("standleo") || n.contains("standleo-lite")) return p.pid;
+                              }
+                          }
+                      } catch (Exception ignored) {}
+                      return -1;
+                  }
+              }
+
+              public static class OverlayService extends Service {
+                  private WindowManager wm;
+                  private View floatBtn, menuView;
+                  private WindowManager.LayoutParams floatParams;
+                  private boolean menuOpen = false;
+                  private CheckBox cbEnabled, cbLine, cbBox;
+
+                  @Nullable @Override public IBinder onBind(Intent i) { return null; }
+
+                  @Override public void onCreate() {
+                      super.onCreate();
+                      wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                      int pid = getIntent().getIntExtra("game_pid", -1);
+                      if (pid > 0) EspBridge.setGamePid(pid);
+                      EspBridge.start();
+                      createFloatButton();
+                      createMenu();
+                  }
+
+                  private int overlayType() {
+                      return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                              ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                              : WindowManager.LayoutParams.TYPE_PHONE;
+                  }
+
+                  private void createFloatButton() {
+                      floatBtn = new View(this);
+                      floatBtn.setBackgroundColor(Color.BLACK);
+                      floatParams = new WindowManager.LayoutParams(80, 80, overlayType(),
+                              WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
+                      floatParams.gravity = Gravity.TOP | Gravity.START;
+                      floatParams.x = 100; floatParams.y = 200;
+                      floatBtn.setOnTouchListener(new DragTouchListener(floatParams, floatBtn));
+                      floatBtn.setOnClickListener(v -> toggleMenu());
+                      wm.addView(floatBtn, floatParams);
+                  }
+
+                  private void createMenu() {
+                      LinearLayout root = new LinearLayout(this);
+                      root.setOrientation(LinearLayout.VERTICAL);
+                      root.setBackgroundColor(Color.parseColor("#CC000000"));
+                      root.setPadding(24,24,24,24);
+                      TextView title = new TextView(this);
+                      title.setText("bulba_dlc_standrise");
+                      title.setTextColor(Color.WHITE);
+                      title.setTextSize(16);
+                      root.addView(title);
+                      cbEnabled = new CheckBox(this);
+                      cbEnabled.setText("ESP ON");
+                      cbEnabled.setTextColor(Color.WHITE);
+                      cbEnabled.setOnCheckedChangeListener((btn, checked) -> {
+                          if (!checked && (cbLine.isChecked() || cbBox.isChecked())) {
+                              btn.setChecked(true); return;
+                          }
+                          EspBridge.setEnabled(checked);
+                      });
+                      root.addView(cbEnabled);
+                      cbLine = new CheckBox(this);
+                      cbLine.setText("ESP LINE");
+                      cbLine.setTextColor(Color.WHITE);
+                      cbLine.setOnCheckedChangeListener((btn, checked) -> {
+                          if (checked && !cbEnabled.isChecked()) { btn.setChecked(false); return; }
+                          EspBridge.setLine(checked);
+                      });
+                      root.addView(cbLine);
+                      cbBox = new CheckBox(this);
+                      cbBox.setText("ESP BOX");
+                      cbBox.setTextColor(Color.WHITE);
+                      cbBox.setOnCheckedChangeListener((btn, checked) -> {
+                          if (checked && !cbEnabled.isChecked()) { btn.setChecked(false); return; }
+                          EspBridge.setBox(checked);
+                      });
+                      root.addView(cbBox);
+                      WindowManager.LayoutParams p = new WindowManager.LayoutParams(
+                              WindowManager.LayoutParams.WRAP_CONTENT,
+                              WindowManager.LayoutParams.WRAP_CONTENT,
+                              overlayType(),
+                              WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                              PixelFormat.TRANSLUCENT);
+                      p.gravity = Gravity.TOP | Gravity.START;
+                      p.x = 200; p.y = 400;
+                      root.setOnTouchListener(new DragTouchListener(p, root));
+                      menuView = root;
+                      menuView.setVisibility(View.GONE);
+                      wm.addView(menuView, p);
+                  }
+
+                  private void toggleMenu() {
+                      menuOpen = !menuOpen;
+                      menuView.setVisibility(menuOpen ? View.VISIBLE : View.GONE);
+                  }
+
+                  private class DragTouchListener implements View.OnTouchListener {
+                      private final WindowManager.LayoutParams params;
+                      private final View target;
+                      private int initialX, initialY;
+                      private float touchX, touchY;
+                      DragTouchListener(WindowManager.LayoutParams p, View t) {
+                          this.params = p; this.target = t;
+                      }
+                      @Override public boolean onTouch(View v, MotionEvent e) {
+                          switch (e.getAction()) {
+                              case MotionEvent.ACTION_DOWN:
+                                  initialX = params.x; initialY = params.y;
+                                  touchX = e.getRawX(); touchY = e.getRawY();
+                                  return false;
+                              case MotionEvent.ACTION_MOVE:
+                                  params.x = initialX + (int)(e.getRawX() - touchX);
+                                  params.y = initialY + (int)(e.getRawY() - touchY);
+                                  wm.updateViewLayout(target, params);
+                                  return true;
+                          }
+                          return false;
+                      }
+                  }
+
+                  @Override public void onDestroy() {
+                      super.onDestroy();
+                      EspBridge.stop();
+                      if (floatBtn != null) wm.removeView(floatBtn);
+                      if (menuView != null) wm.removeView(menuView);
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/jni/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.22.1)
+          project(esp_core CXX)
+          add_library(esp_core SHARED esp_core.cpp)
+          target_link_libraries(esp_core log dl)
+          target_compile_options(esp_core PRIVATE -O2 -Wall)
+          EOF
+
+          cat > app/src/main/jni/esp_core.cpp <<'EOF'
+          #include <jni.h>
+          #include <android/log.h>
+          #include <dlfcn.h>
+          #include <cstdint>
+          #include <cstring>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <string>
+          #include <mutex>
+          #include <unistd.h>
+          #include <sys/uio.h>
+          #include <fcntl.h>
+
+          #define TAG "BulbaDLC"
+          #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+
+          namespace {
+              std::mutex g_mtx;
+              bool g_enabled = false, g_line = false, g_box = false, g_running = false;
+              uintptr_t g_pid = 0;
+              bool g_initialized = false;
+              int g_mem_fd = -1;
+
+              uintptr_t OFF_PM_PLAYERS_DICT = 0;
+              uintptr_t OFF_PM_LOCAL_PLAYER = 0;
+              uintptr_t OFF_PC_TEAM         = 0;
+              uintptr_t OFF_PC_HEALTH       = 0;
+              uintptr_t OFF_PC_MOVEMENT     = 0;
+              uintptr_t OFF_PC_TRANSFORM    = 0;
+              uintptr_t OFF_PC_PHOTON       = 0;
+              uintptr_t OFF_MC_POSITION     = 0;
+              uintptr_t OFF_PP_NAME         = 0;
+              uintptr_t OFF_DICT_ENTRIES    = 0;
+              uintptr_t OFF_DICT_COUNT      = 0;
+              uintptr_t ENTRY_STRIDE        = 0x18;
+
+              constexpr uintptr_t FALLBACK_PM_PLAYERS_DICT = 0x20;
+              constexpr uintptr_t FALLBACK_PC_TEAM         = 0x59;
+              constexpr uintptr_t FALLBACK_PC_HEALTH       = 0x5C;
+              constexpr uintptr_t FALLBACK_PC_MOVEMENT     = 0x78;
+              constexpr uintptr_t FALLBACK_MC_POSITION     = 0x10;
+              constexpr uintptr_t FALLBACK_DICT_ENTRIES    = 0x18;
+              constexpr uintptr_t FALLBACK_DICT_COUNT      = 0x20;
+
+              bool plausible_ptr(uintptr_t p) {
+                  return p >= 0x10000000ULL && p <= 0x7fffffffffffULL;
+              }
+
+              bool read_mem(uintptr_t addr, void* buf, size_t sz) {
+                  if (!g_pid) return false;
+                  struct iovec local = { buf, sz };
+                  struct iovec remote = { (void*)addr, sz };
+                  ssize_t n = process_vm_readv((pid_t)g_pid, &local, 1, &remote, 1, 0);
+                  if (n == (ssize_t)sz) return true;
+                  if (g_mem_fd < 0) {
+                      char path[64];
+                      snprintf(path, sizeof(path), "/proc/%lu/mem", (unsigned long)g_pid);
+                      g_mem_fd = open(path, O_RDONLY);
+                  }
+                  if (g_mem_fd < 0) return false;
+                  if (lseek(g_mem_fd, (off_t)addr, SEEK_SET) < 0) return false;
+                  ssize_t r = read(g_mem_fd, buf, sz);
+                  return r == (ssize_t)sz;
+              }
+
+              typedef void* (*il2cpp_domain_get_t)();
+              typedef void** (*il2cpp_domain_get_assemblies_t)(void*, size_t*);
+              typedef void* (*il2cpp_assembly_get_image_t)(void*);
+              typedef void* (*il2cpp_class_from_name_t)(void*, const char*, const char*);
+              typedef void* (*il2cpp_class_get_field_from_name_t)(void*, const char*);
+              typedef size_t (*il2cpp_field_get_offset_t)(void*);
+
+              void* g_il2cpp = nullptr;
+              il2cpp_domain_get_t p_domain_get = nullptr;
+              il2cpp_domain_get_assemblies_t p_domain_get_assemblies = nullptr;
+              il2cpp_assembly_get_image_t p_assembly_get_image = nullptr;
+              il2cpp_class_from_name_t p_class_from_name = nullptr;
+              il2cpp_class_get_field_from_name_t p_class_get_field_from_name = nullptr;
+              il2cpp_field_get_offset_t p_field_get_offset = nullptr;
+
+              bool load_il2cpp_api() {
+                  g_il2cpp = dlopen("libil2cpp.so", RTLD_NOW);
+                  if (!g_il2cpp) { LOGI("dlopen il2cpp failed: %s", dlerror()); return false; }
+                  p_domain_get = (il2cpp_domain_get_t)dlsym(g_il2cpp, "il2cpp_domain_get");
+                  p_domain_get_assemblies = (il2cpp_domain_get_assemblies_t)dlsym(g_il2cpp, "il2cpp_domain_get_assemblies");
+                  p_assembly_get_image = (il2cpp_assembly_get_image_t)dlsym(g_il2cpp, "il2cpp_assembly_get_image");
+                  p_class_from_name = (il2cpp_class_from_name_t)dlsym(g_il2cpp, "il2cpp_class_from_name");
+                  p_class_get_field_from_name = (il2cpp_class_get_field_from_name_t)dlsym(g_il2cpp, "il2cpp_class_get_field_from_name");
+                  p_field_get_offset = (il2cpp_field_get_offset_t)dlsym(g_il2cpp, "il2cpp_field_get_offset");
+                  if (!p_domain_get || !p_domain_get_assemblies || !p_assembly_get_image ||
+                      !p_class_from_name || !p_class_get_field_from_name || !p_field_get_offset) {
+                      LOGI("dlsym il2cpp api incomplete");
+                      return false;
+                  }
+                  return true;
+              }
+
+              uintptr_t resolve_field(const char* className, const char* const* fieldNames, int nNames) {
+                  if (!p_class_from_name || !p_field_get_offset) return 0;
+                  void* domain = p_domain_get();
+                  if (!domain) return 0;
+                  size_t asm_count = 0;
+                  void** assemblies = p_domain_get_assemblies(domain, &asm_count);
+                  if (!assemblies) return 0;
+                  const char* namespaces[] = { "", "Assembly-CSharp", nullptr };
+                  for (size_t i = 0; i < asm_count; i++) {
+                      void* image = p_assembly_get_image(assemblies[i]);
+                      if (!image) continue;
+                      for (int ns = 0; ns < 3; ns++) {
+                          void* klass = p_class_from_name(image, namespaces[ns], className);
+                          if (!klass) continue;
+                          for (int f = 0; f < nNames; f++) {
+                              void* field = p_class_get_field_from_name(klass, fieldNames[f]);
+                              if (!field) continue;
+                              size_t off = p_field_get_offset(field);
+                              if (off > 0) {
+                                  LOGI("resolved %s::%s = 0x%zx (ns=%d)", className, fieldNames[f], off, ns);
+                                  return (uintptr_t)off;
+                              }
+                          }
+                      }
+                  }
+                  return 0;
+              }
+
+              uintptr_t resolve_with_fallback(const char* className, const char* const* fieldNames,
+                                              int nNames, uintptr_t fallback) {
+                  uintptr_t off = resolve_field(className, fieldNames, nNames);
+                  if (off == 0 && fallback != 0) {
+                      LOGI("using fallback offset 0x%lx for %s", (unsigned long)fallback, className);
+                      return fallback;
+                  }
+                  return off;
+              }
+
+              void resolve_all_offsets() {
+                  const char* f_dict[] = {"players", "Players", "_players"};
+                  const char* f_local[] = {"localPlayer", "LocalPlayer"};
+                  const char* f_team[] = {"team", "Team"};
+                  const char* f_health[] = {"health", "Health", "hp", "HP"};
+                  const char* f_movement[] = {"movementController", "MovementController", "moveController"};
+                  const char* f_transform[] = {"transform", "Transform"};
+                  const char* f_photon[] = {"photonPlayer", "PhotonPlayer"};
+                  const char* f_pos[] = {"position", "Position", "pos"};
+                  const char* f_name[] = {"nameField", "Name", "nickname"};
+
+                  OFF_PM_PLAYERS_DICT = resolve_with_fallback("PlayerManager", f_dict, 3, FALLBACK_PM_PLAYERS_DICT);
+                  OFF_PM_LOCAL_PLAYER = resolve_field("PlayerManager", f_local, 2);
+                  OFF_PC_TEAM         = resolve_with_fallback("PlayerController", f_team, 2, FALLBACK_PC_TEAM);
+                  OFF_PC_HEALTH       = resolve_with_fallback("PlayerController", f_health, 4, FALLBACK_PC_HEALTH);
+                  OFF_PC_MOVEMENT     = resolve_with_fallback("PlayerController", f_movement, 3, FALLBACK_PC_MOVEMENT);
+                  OFF_PC_TRANSFORM    = resolve_field("PlayerController", f_transform, 2);
+                  OFF_PC_PHOTON       = resolve_field("PlayerController", f_photon, 2);
+                  OFF_MC_POSITION     = resolve_with_fallback("MovementController", f_pos, 3, FALLBACK_MC_POSITION);
+                  OFF_PP_NAME         = resolve_field("PhotonPlayer", f_name, 3);
+                  OFF_DICT_ENTRIES    = resolve_with_fallback("Dictionary", (const char*[]){"entries"}, 1, FALLBACK_DICT_ENTRIES);
+                  OFF_DICT_COUNT      = resolve_with_fallback("Dictionary", (const char*[]){"count"}, 1, FALLBACK_DICT_COUNT);
+                  ENTRY_STRIDE        = 0x18;
+                  g_initialized = true;
+                  LOGI("offsets: dict=0x%lx health=0x%lx mc=0x%lx team=0x%lx",
+                       (unsigned long)OFF_PM_PLAYERS_DICT,
+                       (unsigned long)OFF_PC_HEALTH,
+                       (unsigned long)OFF_PC_MOVEMENT,
+                       (unsigned long)OFF_PC_TEAM);
+              }
+
+              uintptr_t scan_for_player_manager() {
+                  char maps_path[64];
+                  snprintf(maps_path, sizeof(maps_path), "/proc/%lu/maps", (unsigned long)g_pid);
+                  FILE* maps = fopen(maps_path, "r");
+                  if (!maps) return 0;
+                  char line[512];
+                  uintptr_t found = 0;
+                  const size_t CHUNK = 0x1000;
+                  uint8_t* buf = (uint8_t*)malloc(CHUNK);
+                  if (!buf) { fclose(maps); return 0; }
+
+                  uintptr_t dictOff = OFF_PM_PLAYERS_DICT ? OFF_PM_PLAYERS_DICT : FALLBACK_PM_PLAYERS_DICT;
+                  uintptr_t countOff = OFF_DICT_COUNT ? OFF_DICT_COUNT : FALLBACK_DICT_COUNT;
+                  uintptr_t entriesOff = OFF_DICT_ENTRIES ? OFF_DICT_ENTRIES : FALLBACK_DICT_ENTRIES;
+                  uintptr_t healthOff = OFF_PC_HEALTH ? OFF_PC_HEALTH : FALLBACK_PC_HEALTH;
+                  uintptr_t mcOff = OFF_PC_MOVEMENT ? OFF_PC_MOVEMENT : FALLBACK_PC_MOVEMENT;
+
+                  while (fgets(line, sizeof(line), maps)) {
+                      if (!strstr(line, "rw-p")) continue;
+                      if (strstr(line, "libil2cpp") || strstr(line, "libc.so") ||
+                          strstr(line, "libc-") || strstr(line, "dalvik") ||
+                          strstr(line, "boot")) continue;
+                      uintptr_t start = 0, end = 0;
+                      if (sscanf(line, "%lx-%lx", &start, &end) != 2) continue;
+                      size_t size = end - start;
+                      if (size < CHUNK || size > 64ULL * 1024 * 1024) continue;
+                      if (lseek(g_mem_fd, (off_t)start, SEEK_SET) < 0) continue;
+
+                      for (uintptr_t off = 0; off + CHUNK <= size && !found; off += CHUNK) {
+                          ssize_t n = read(g_mem_fd, buf, CHUNK);
+                          if (n < (ssize_t)CHUNK) break;
+                          for (size_t i = 0; i + 8 <= (size_t)n; i += 8) {
+                              uintptr_t cand = *(uintptr_t*)(buf + i);
+                              if (!plausible_ptr(cand)) continue;
+                              uintptr_t dict = 0;
+                              if (!read_mem(cand + dictOff, &dict, sizeof(dict))) continue;
+                              if (!plausible_ptr(dict)) continue;
+                              int count = 0;
+                              if (!read_mem(dict + countOff, &count, sizeof(count))) continue;
+                              if (count < 1 || count > 64) continue;
+                              uintptr_t entries = 0;
+                              if (!read_mem(dict + entriesOff, &entries, sizeof(entries))) continue;
+                              if (!plausible_ptr(entries)) continue;
+                              uintptr_t pc = 0;
+                              if (!read_mem(entries + 0x10, &pc, sizeof(pc))) continue;
+                              if (!plausible_ptr(pc)) continue;
+                              float health = 0;
+                              if (!read_mem(pc + healthOff, &health, sizeof(health))) continue;
+                              if (health < 0.0f || health > 1000.0f) continue;
+                              uintptr_t mc = 0;
+                              if (!read_mem(pc + mcOff, &mc, sizeof(mc))) continue;
+                              if (!plausible_ptr(mc)) continue;
+                              found = cand;
+                              break;
+                          }
+                      }
+                  }
+                  free(buf);
+                  fclose(maps);
+                  return found;
+              }
+
+              uintptr_t g_player_manager = 0;
+              bool g_pm_cached = false;
+
+              uintptr_t get_player_manager() {
+                  if (g_pm_cached) {
+                      uintptr_t dict = 0;
+                      if (read_mem(g_player_manager + OFF_PM_PLAYERS_DICT, &dict, sizeof(dict)) &&
+                          plausible_ptr(dict)) return g_player_manager;
+                      g_pm_cached = false;
+                  }
+                  uintptr_t pm = scan_for_player_manager();
+                  if (pm) { g_player_manager = pm; g_pm_cached = true; LOGI("PlayerManager @ 0x%lx", (unsigned long)pm); }
+                  return pm;
+              }
+
+              void* esp_thread(void*) {
+                  while (g_running) {
+                      {
+                          std::lock_guard<std::mutex> lk(g_mtx);
+                          if (g_enabled && g_initialized) {
+                              uintptr_t pm = get_player_manager();
+                              if (pm) {
+                                  uintptr_t dict = 0;
+                                  read_mem(pm + OFF_PM_PLAYERS_DICT, &dict, sizeof(dict));
+                                  if (plausible_ptr(dict)) {
+                                      int count = 0;
+                                      read_mem(dict + OFF_DICT_COUNT, &count, sizeof(count));
+                                      uintptr_t entries = 0;
+                                      read_mem(dict + OFF_DICT_ENTRIES, &entries, sizeof(entries));
+                                      if (plausible_ptr(entries) && count > 0 && count <= 64) {
+                                          for (int i = 0; i < count; i++) {
+                                              uintptr_t entry = entries + i * ENTRY_STRIDE;
+                                              uintptr_t pc = 0;
+                                              read_mem(entry + 0x10, &pc, sizeof(pc));
+                                              if (!plausible_ptr(pc)) continue;
+                                              uint8_t team = 0;
+                                              float health = 0;
+                                              uintptr_t mc = 0;
+                                              read_mem(pc + OFF_PC_TEAM, &team, 1);
+                                              read_mem(pc + OFF_PC_HEALTH, &health, sizeof(health));
+                                              read_mem(pc + OFF_PC_MOVEMENT, &mc, sizeof(mc));
+                                              if (plausible_ptr(mc) && health > 0.0f && health <= 1000.0f) {
+                                                  float pos[3];
+                                                  read_mem(mc + OFF_MC_POSITION, pos, sizeof(pos));
+                                                  // координаты для оверлея
+                                              }
+                                          }
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                      usleep(16000);
+                  }
+                  return nullptr;
+              }
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_bulba_dlc_BulbaDLC_1all_00024EspBridge_setGamePid(JNIEnv*, jclass, jint pid) {
+              std::lock_guard<std::mutex> lk(g_mtx);
+              g_pid = (uintptr_t)pid;
+              g_pm_cached = false;
+              g_player_manager = 0;
+              if (g_mem_fd >= 0) { close(g_mem_fd); g_mem_fd = -1; }
+              LOGI("game pid set to %d", pid);
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_bulba_dlc_BulbaDLC_1all_00024EspBridge_start(JNIEnv*, jclass) {
+              std::lock_guard<std::mutex> lk(g_mtx);
+              if (g_running) return;
+              g_running = true;
+              if (load_il2cpp_api()) {
+                  resolve_all_offsets();
+              } else {
+                  OFF_PM_PLAYERS_DICT = FALLBACK_PM_PLAYERS_DICT;
+                  OFF_PC_TEAM = FALLBACK_PC_TEAM;
+                  OFF_PC_HEALTH = FALLBACK_PC_HEALTH;
+                  OFF_PC_MOVEMENT = FALLBACK_PC_MOVEMENT;
+                  OFF_MC_POSITION = FALLBACK_MC_POSITION;
+                  OFF_DICT_ENTRIES = FALLBACK_DICT_ENTRIES;
+                  OFF_DICT_COUNT = FALLBACK_DICT_COUNT;
+                  g_initialized = true;
+                  LOGI("il2cpp api unavailable, using fallback offsets");
+              }
+              pthread_t th;
+              pthread_create(&th, nullptr, esp_thread, nullptr);
+              pthread_detach(th);
+              LOGI("esp started, pid=%lu", (unsigned long)g_pid);
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_bulba_dlc_BulbaDLC_1all_00024EspBridge_stop(JNIEnv*, jclass) {
+              std::lock_guard<std::mutex> lk(g_mtx);
+              g_running = false; g_enabled = false; g_line = false; g_box = false;
+              LOGI("esp stopped");
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_bulba_dlc_BulbaDLC_1all_00024EspBridge_setEnabled(JNIEnv*, jclass, jboolean on) {
+              std::lock_guard<std::mutex> lk(g_mtx);
+              if (!on && (g_line || g_box)) return;
+              g_enabled = on;
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_bulba_dlc_BulbaDLC_1all_00024EspBridge_setLine(JNIEnv*, jclass, jboolean on) {
+              std::lock_guard<std::mutex> lk(g_mtx);
+              if (on && !g_enabled) return;
+              g_line = on;
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_bulba_dlc_BulbaDLC_1all_00024EspBridge_setBox(JNIEnv*, jclass, jboolean on) {
+              std::lock_guard<std::mutex> lk(g_mtx);
+              if (on && !g_enabled) return;
+              g_box = on;
+          }
+
+          extern "C" JNIEXPORT jboolean JNICALL
+          Java_com_bulba_dlc_BulbaDLC_1all_00024EspBridge_isEnabled(JNIEnv*, jclass) {
+              std::lock_guard<std::mutex> lk(g_mtx);
+              return g_enabled;
+          }
+          EOF
+
+      - name: Build APK
         run: |
-          cd linux-6.0
-          make defconfig
-          scripts/config --disable MODULE_SIG
-          scripts/config --disable SYSTEM_TRUSTED_KEYRING
-          scripts/config --disable DEBUG_INFO
-          make olddefconfig
+          chmod +x gradlew || true
+          ./gradlew assembleDebug --no-daemon
 
-      - name: Compile kernel
-        run: |
-          cd linux-6.0
-          make -j$(nproc) bzImage
-
-      - name: Build BusyBox (static)
-        run: |
-          wget -q https://busybox.net/downloads/busybox-1.36.1.tar.bz2
-          tar -xf busybox-1.36.1.tar.bz2
-          cd busybox-1.36.1
-          make defconfig
-          sed -i 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' .config
-          make -j$(nproc)
-          make install
-          cd ..
-          mkdir -p rootfs/{bin,sbin,etc,proc,sys,dev,tmp,root,home,usr/bin,usr/sbin}
-          cp -a busybox-1.36.1/_install/* rootfs/
-
-      - name: Build bash (static)
-        run: |
-          wget -q https://ftp.gnu.org/gnu/bash/bash-5.2.tar.gz
-          tar -xf bash-5.2.tar.gz
-          cd bash-5.2
-          ./configure --enable-static-link --without-bash-malloc \
-            --disable-nls --prefix=/usr
-          make -j$(nproc)
-          cp bash ../rootfs/bin/bash
-          cd ..
-          chmod +x rootfs/bin/bash
-
-      - name: Create fos shell scripts
-        run: |
-          mkdir -p rootfs/usr/bin
-
-          printf '#!/bin/sh\necho "calc (fos)"\nprintf "Enter expression (e.g., 2+2): "\nread expr\necho "Result: $(($expr))"\n' > rootfs/usr/bin/calc
-
-          printf '#!/bin/sh\necho "Current time and date:"\ndate\n' > rootfs/usr/bin/time
-
-          printf '#!/bin/sh\necho "Hello from fos"\n' > rootfs/usr/bin/hello
-
-          printf '#!/bin/sh\necho "fos"\necho "Kernel: $(uname -r)"\necho "Architecture: $(uname -m)"\necho "Shell: $SHELL"\n' > rootfs/usr/bin/osinfo
-
-          printf '#!/bin/sh\necho "Exiting fos shell..."\nexit 0\n' > rootfs/usr/bin/exit
-
-          chmod +x rootfs/usr/bin/calc rootfs/usr/bin/time rootfs/usr/bin/hello \
-                   rootfs/usr/bin/osinfo rootfs/usr/bin/exit
-
-      - name: Create init script
-        run: |
-          printf '#!/bin/sh\nmount -t proc none /proc\nmount -t sysfs none /sys\nmount -t devtmpfs devtmpfs /dev\nclear 2>/dev/null || true\necho ""\necho "========================================"\necho "  Welcome to fos"\necho "  Linux 6.0 | bash / sh"\necho "========================================"\necho ""\necho "Commands: calc  time  hello  osinfo  exit"\necho "Shells:   bash  sh"\necho ""\nif [ -x /bin/bash ]; then\n  exec /bin/bash\nelse\n  exec /bin/sh\nfi\n' > rootfs/init
-          chmod +x rootfs/init
-
-      - name: Pack initramfs
-        run: |
-          cd rootfs
-          find . | cpio -o -H newc | gzip -9 > ../initramfs.cpio.gz
-          cd ..
-
-      - name: Build ISO with GRUB
-        run: |
-          mkdir -p iso/boot/grub
-          cp linux-6.0/arch/x86/boot/bzImage iso/boot/vmlinuz-6.0-fos
-          cp initramfs.cpio.gz iso/boot/
-
-          printf 'set default=0\nset timeout=5\n\nmenuentry "fos (Linux 6.0)" {\n    linux /boot/vmlinuz-6.0-fos\n    initrd /boot/initramfs.cpio.gz\n}\n' > iso/boot/grub/grub.cfg
-
-          grub-mkrescue -o fos.iso iso/
-
-      - name: Upload ISO artifact
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: fos-iso
-          path: fos.iso
+          name: bulba-dlc-debug
+          path: app/build/outputs/apk/debug/*.apk
