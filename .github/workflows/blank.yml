@@ -235,6 +235,7 @@ jobs:
                   private WindowManager.LayoutParams floatParams;
                   private boolean menuOpen = false;
                   private CheckBox cbEnabled, cbLine, cbBox;
+                  private boolean espStarted = false;
 
                   @Nullable @Override public IBinder onBind(Intent i) { return null; }
 
@@ -242,12 +243,21 @@ jobs:
                       super.onCreate();
                       startForegroundNotification();
                       wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-                      int pid = getIntent().getIntExtra("game_pid", -1);
-                      if (pid > 0) EspBridge.setGamePid(pid);
-                      EspBridge.start();
                       createEspSurface();
                       createFloatButton();
                       createMenu();
+                  }
+
+                  @Override public int onStartCommand(Intent intent, int flags, int startId) {
+                      if (intent != null && !espStarted) {
+                          int pid = intent.getIntExtra("game_pid", -1);
+                          if (pid > 0) {
+                              EspBridge.setGamePid(pid);
+                              EspBridge.start();
+                              espStarted = true;
+                          }
+                      }
+                      return START_STICKY;
                   }
 
                   private void startForegroundNotification() {
