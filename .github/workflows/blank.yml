@@ -26,6 +26,14 @@ jobs:
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.5'
+
+      - name: Generate Gradle wrapper if missing
+        run: |
+          if [ ! -f gradlew ]; then
+            gradle wrapper --gradle-version 8.5
+          fi
 
       - name: Create project files
         run: |
@@ -61,6 +69,7 @@ jobs:
           android {
               namespace 'com.bulba.dlc'
               compileSdk 34
+              ndkVersion "26.1.10909125"
               defaultConfig {
                   applicationId "com.bulba.dlc"
                   minSdk 23
@@ -108,6 +117,9 @@ jobs:
           package com.bulba.dlc;
 
           import android.app.ActivityManager;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
           import android.app.Service;
           import android.content.Context;
           import android.content.Intent;
@@ -120,6 +132,8 @@ jobs:
           import android.provider.Settings;
           import android.view.Gravity;
           import android.view.MotionEvent;
+          import android.view.SurfaceHolder;
+          import android.view.SurfaceView;
           import android.view.View;
           import android.view.WindowManager;
           import android.widget.*;
@@ -139,6 +153,10 @@ jobs:
                   public static native void setBox(boolean on);
                   public static native boolean isEnabled();
                   public static native void setGamePid(int pid);
+                  public static native void onSurfaceCreated(SurfaceHolder holder);
+                  public static native void onSurfaceChanged(int w, int h);
+                  public static native void onSurfaceDestroyed();
+                  public static native void renderFrame();
               }
 
               public static class KeyActivity extends AppCompatActivity {
@@ -219,6 +237,7 @@ jobs:
               public static class OverlayService extends Service {
                   private WindowManager wm;
                   private View floatBtn, menuView;
+                  private SurfaceView espView;
                   private WindowManager.LayoutParams floatParams;
                   private boolean menuOpen = false;
                   private CheckBox cbEnabled, cbLine, cbBox;
@@ -227,18 +246,69 @@ jobs:
 
                   @Override public void onCreate() {
                       super.onCreate();
+                      startForegroundNotification();
                       wm = (WindowManager) getSystemService(WINDOW_SERVICE);
                       int pid = getIntent().getIntExtra("game_pid", -1);
                       if (pid > 0) EspBridge.setGamePid(pid);
                       EspBridge.start();
+                      createEspSurface();
                       createFloatButton();
                       createMenu();
+                  }
+
+                  private void startForegroundNotification() {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          NotificationChannel ch = new NotificationChannel(
+                                  "bulba", "Bulba DLC", NotificationManager.IMPORTANCE_LOW);
+                          NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                          if (nm != null) nm.createNotificationChannel(ch);
+                          Notification n = new Notification.Builder(this, "bulba")
+                                  .setContentTitle("Bulba DLC")
+                                  .setContentText("ESP active")
+                                  .setSmallIcon(android.R.drawable.ic_menu_info_details)
+                                  .build();
+                          startForeground(1, n);
+                      } else {
+                          Notification n = new Notification.Builder(this)
+                                  .setContentTitle("Bulba DLC")
+                                  .setContentText("ESP active")
+                                  .setSmallIcon(android.R.drawable.ic_menu_info_details)
+                                  .build();
+                          startForeground(1, n);
+                      }
                   }
 
                   private int overlayType() {
                       return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                               ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                               : WindowManager.LayoutParams.TYPE_PHONE;
+                  }
+
+                  private void createEspSurface() {
+                      espView = new SurfaceView(this);
+                      espView.setZOrderMediaOverlay(true);
+                      espView.getHolder().setFormat(PixelFormat.TRANSLUCENT);
+                      espView.getHolder().addCallback(new SurfaceHolder.Callback() {
+                          @Override public void surfaceCreated(SurfaceHolder h) {
+                              EspBridge.onSurfaceCreated(h);
+                          }
+                          @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int ht) {
+                              EspBridge.onSurfaceChanged(w, ht);
+                          }
+                          @Override public void surfaceDestroyed(SurfaceHolder h) {
+                              EspBridge.onSurfaceDestroyed();
+                          }
+                      });
+                      WindowManager.LayoutParams p = new WindowManager.LayoutParams(
+                              WindowManager.LayoutParams.MATCH_PARENT,
+                              WindowManager.LayoutParams.MATCH_PARENT,
+                              overlayType(),
+                              WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE |
+                              WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE |
+                              WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                              PixelFormat.TRANSLUCENT);
+                      p.gravity = Gravity.TOP | Gravity.START;
+                      wm.addView(espView, p);
                   }
 
                   private void createFloatButton() {
@@ -337,6 +407,7 @@ jobs:
                       EspBridge.stop();
                       if (floatBtn != null) wm.removeView(floatBtn);
                       if (menuView != null) wm.removeView(menuView);
+                      if (espView != null) wm.removeView(espView);
                   }
               }
           }
@@ -346,13 +417,14 @@ jobs:
           cmake_minimum_required(VERSION 3.22.1)
           project(esp_core CXX)
           add_library(esp_core SHARED esp_core.cpp)
-          target_link_libraries(esp_core log dl)
+          target_link_libraries(esp_core log dl GLESv2 android EGL)
           target_compile_options(esp_core PRIVATE -O2 -Wall)
           EOF
 
           cat > app/src/main/jni/esp_core.cpp <<'EOF'
           #include <jni.h>
           #include <android/log.h>
+          #include <android/native_window_jni.h>
           #include <dlfcn.h>
           #include <cstdint>
           #include <cstring>
@@ -364,6 +436,10 @@ jobs:
           #include <sys/uio.h>
           #include <fcntl.h>
           #include <pthread.h>
+          #include <cmath>
+          #include <time.h>
+          #include <GLES2/gl2.h>
+          #include <EGL/egl.h>
 
           #define TAG "BulbaDLC"
           #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -375,6 +451,19 @@ jobs:
               bool g_initialized = false;
               int g_mem_fd = -1;
 
+              EGLDisplay g_display = EGL_NO_DISPLAY;
+              EGLSurface g_surface = EGL_NO_SURFACE;
+              EGLContext g_context = EGL_NO_CONTEXT;
+              ANativeWindow* g_window = nullptr;
+              int g_width = 0, g_height = 0;
+
+              GLuint g_program = 0;
+              GLuint g_vbo = 0;
+              GLint g_attrPos = -1;
+              GLint g_colorLoc = -1;
+              GLint g_resLoc = -1;
+
+              // Оффсеты (заполняются сканом или fallback)
               uintptr_t OFF_PM_PLAYERS_DICT = 0;
               uintptr_t OFF_PM_LOCAL_PLAYER = 0;
               uintptr_t OFF_PC_TEAM         = 0;
@@ -388,13 +477,18 @@ jobs:
               uintptr_t OFF_DICT_COUNT      = 0;
               uintptr_t ENTRY_STRIDE        = 0x18;
 
-              constexpr uintptr_t FALLBACK_PM_PLAYERS_DICT = 0x20;
-              constexpr uintptr_t FALLBACK_PC_TEAM         = 0x59;
-              constexpr uintptr_t FALLBACK_PC_HEALTH       = 0x5C;
-              constexpr uintptr_t FALLBACK_PC_MOVEMENT     = 0x78;
-              constexpr uintptr_t FALLBACK_MC_POSITION     = 0x10;
-              constexpr uintptr_t FALLBACK_DICT_ENTRIES    = 0x18;
-              constexpr uintptr_t FALLBACK_DICT_COUNT      = 0x20;
+              // Fallback-оффсеты (Unity-билд StandRise)
+              constexpr uintptr_t FB_PM_PLAYERS_DICT = 0x20;
+              constexpr uintptr_t FB_PC_TEAM         = 0x59;
+              constexpr uintptr_t FB_PC_HEALTH       = 0x5C;
+              constexpr uintptr_t FB_PC_MOVEMENT     = 0x78;
+              constexpr uintptr_t FB_MC_POSITION     = 0x10;
+              constexpr uintptr_t FB_DICT_ENTRIES    = 0x18;
+              constexpr uintptr_t FB_DICT_COUNT      = 0x20;
+
+              float g_viewProj[16] = {0};
+              uintptr_t g_camera_instance = 0;
+              bool g_camera_cached = false;
 
               bool plausible_ptr(uintptr_t p) {
                   return p >= 0x10000000ULL && p <= 0x7fffffffffffULL;
@@ -417,109 +511,13 @@ jobs:
                   return r == (ssize_t)sz;
               }
 
-              typedef void* (*il2cpp_domain_get_t)();
-              typedef void** (*il2cpp_domain_get_assemblies_t)(void*, size_t*);
-              typedef void* (*il2cpp_assembly_get_image_t)(void*);
-              typedef void* (*il2cpp_class_from_name_t)(void*, const char*, const char*);
-              typedef void* (*il2cpp_class_get_field_from_name_t)(void*, const char*);
-              typedef size_t (*il2cpp_field_get_offset_t)(void*);
-
-              void* g_il2cpp = nullptr;
-              il2cpp_domain_get_t p_domain_get = nullptr;
-              il2cpp_domain_get_assemblies_t p_domain_get_assemblies = nullptr;
-              il2cpp_assembly_get_image_t p_assembly_get_image = nullptr;
-              il2cpp_class_from_name_t p_class_from_name = nullptr;
-              il2cpp_class_get_field_from_name_t p_class_get_field_from_name = nullptr;
-              il2cpp_field_get_offset_t p_field_get_offset = nullptr;
-
-              bool load_il2cpp_api() {
-                  g_il2cpp = dlopen("libil2cpp.so", RTLD_NOW);
-                  if (!g_il2cpp) { LOGI("dlopen il2cpp failed: %s", dlerror()); return false; }
-                  p_domain_get = (il2cpp_domain_get_t)dlsym(g_il2cpp, "il2cpp_domain_get");
-                  p_domain_get_assemblies = (il2cpp_domain_get_assemblies_t)dlsym(g_il2cpp, "il2cpp_domain_get_assemblies");
-                  p_assembly_get_image = (il2cpp_assembly_get_image_t)dlsym(g_il2cpp, "il2cpp_assembly_get_image");
-                  p_class_from_name = (il2cpp_class_from_name_t)dlsym(g_il2cpp, "il2cpp_class_from_name");
-                  p_class_get_field_from_name = (il2cpp_class_get_field_from_name_t)dlsym(g_il2cpp, "il2cpp_class_get_field_from_name");
-                  p_field_get_offset = (il2cpp_field_get_offset_t)dlsym(g_il2cpp, "il2cpp_field_get_offset");
-                  if (!p_domain_get || !p_domain_get_assemblies || !p_assembly_get_image ||
-                      !p_class_from_name || !p_class_get_field_from_name || !p_field_get_offset) {
-                      LOGI("dlsym il2cpp api incomplete");
-                      return false;
-                  }
-                  return true;
+              uint64_t now_ms() {
+                  struct timespec ts;
+                  clock_gettime(CLOCK_MONOTONIC, &ts);
+                  return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
               }
 
-              uintptr_t resolve_field(const char* className, const char* const* fieldNames, int nNames) {
-                  if (!p_class_from_name || !p_field_get_offset) return 0;
-                  void* domain = p_domain_get();
-                  if (!domain) return 0;
-                  size_t asm_count = 0;
-                  void** assemblies = p_domain_get_assemblies(domain, &asm_count);
-                  if (!assemblies) return 0;
-                  const char* namespaces[] = { "", "Assembly-CSharp", nullptr };
-                  for (size_t i = 0; i < asm_count; i++) {
-                      void* image = p_assembly_get_image(assemblies[i]);
-                      if (!image) continue;
-                      for (int ns = 0; ns < 3; ns++) {
-                          void* klass = p_class_from_name(image, namespaces[ns], className);
-                          if (!klass) continue;
-                          for (int f = 0; f < nNames; f++) {
-                              void* field = p_class_get_field_from_name(klass, fieldNames[f]);
-                              if (!field) continue;
-                              size_t off = p_field_get_offset(field);
-                              if (off > 0) {
-                                  LOGI("resolved %s::%s = 0x%zx (ns=%d)", className, fieldNames[f], off, ns);
-                                  return (uintptr_t)off;
-                              }
-                          }
-                      }
-                  }
-                  return 0;
-              }
-
-              uintptr_t resolve_with_fallback(const char* className, const char* const* fieldNames,
-                                              int nNames, uintptr_t fallback) {
-                  uintptr_t off = resolve_field(className, fieldNames, nNames);
-                  if (off == 0 && fallback != 0) {
-                      LOGI("using fallback offset 0x%lx for %s", (unsigned long)fallback, className);
-                      return fallback;
-                  }
-                  return off;
-              }
-
-              void resolve_all_offsets() {
-                  const char* f_dict[] = {"players", "Players", "_players"};
-                  const char* f_local[] = {"localPlayer", "LocalPlayer"};
-                  const char* f_team[] = {"team", "Team"};
-                  const char* f_health[] = {"health", "Health", "hp", "HP"};
-                  const char* f_movement[] = {"movementController", "MovementController", "moveController"};
-                  const char* f_transform[] = {"transform", "Transform"};
-                  const char* f_photon[] = {"photonPlayer", "PhotonPlayer"};
-                  const char* f_pos[] = {"position", "Position", "pos"};
-                  const char* f_name[] = {"nameField", "Name", "nickname"};
-
-                  OFF_PM_PLAYERS_DICT = resolve_with_fallback("PlayerManager", f_dict, 3, FALLBACK_PM_PLAYERS_DICT);
-                  OFF_PM_LOCAL_PLAYER = resolve_field("PlayerManager", f_local, 2);
-                  OFF_PC_TEAM         = resolve_with_fallback("PlayerController", f_team, 2, FALLBACK_PC_TEAM);
-                  OFF_PC_HEALTH       = resolve_with_fallback("PlayerController", f_health, 4, FALLBACK_PC_HEALTH);
-                  OFF_PC_MOVEMENT     = resolve_with_fallback("PlayerController", f_movement, 3, FALLBACK_PC_MOVEMENT);
-                  OFF_PC_TRANSFORM    = resolve_field("PlayerController", f_transform, 2);
-                  OFF_PC_PHOTON       = resolve_field("PlayerController", f_photon, 2);
-                  OFF_MC_POSITION     = resolve_with_fallback("MovementController", f_pos, 3, FALLBACK_MC_POSITION);
-                  OFF_PP_NAME         = resolve_field("PhotonPlayer", f_name, 3);
-                  const char* f_entries[] = {"entries"};
-                  const char* f_count[] = {"count"};
-                  OFF_DICT_ENTRIES    = resolve_with_fallback("Dictionary", f_entries, 1, FALLBACK_DICT_ENTRIES);
-                  OFF_DICT_COUNT      = resolve_with_fallback("Dictionary", f_count, 1, FALLBACK_DICT_COUNT);
-                  ENTRY_STRIDE        = 0x18;
-                  g_initialized = true;
-                  LOGI("offsets: dict=0x%lx health=0x%lx mc=0x%lx team=0x%lx",
-                       (unsigned long)OFF_PM_PLAYERS_DICT,
-                       (unsigned long)OFF_PC_HEALTH,
-                       (unsigned long)OFF_PC_MOVEMENT,
-                       (unsigned long)OFF_PC_TEAM);
-              }
-
+              // ============ Скан PlayerManager с перебором смещений ============
               uintptr_t scan_for_player_manager() {
                   char maps_path[64];
                   snprintf(maps_path, sizeof(maps_path), "/proc/%lu/maps", (unsigned long)g_pid);
@@ -531,18 +529,19 @@ jobs:
                   uint8_t* buf = (uint8_t*)malloc(CHUNK);
                   if (!buf) { fclose(maps); return 0; }
 
-                  uintptr_t dictOff = OFF_PM_PLAYERS_DICT ? OFF_PM_PLAYERS_DICT : FALLBACK_PM_PLAYERS_DICT;
-                  uintptr_t countOff = OFF_DICT_COUNT ? OFF_DICT_COUNT : FALLBACK_DICT_COUNT;
-                  uintptr_t entriesOff = OFF_DICT_ENTRIES ? OFF_DICT_ENTRIES : FALLBACK_DICT_ENTRIES;
-                  uintptr_t healthOff = OFF_PC_HEALTH ? OFF_PC_HEALTH : FALLBACK_PC_HEALTH;
-                  uintptr_t mcOff = OFF_PC_MOVEMENT ? OFF_PC_MOVEMENT : FALLBACK_PC_MOVEMENT;
-
                   if (g_mem_fd < 0) {
                       char mem_path[64];
                       snprintf(mem_path, sizeof(mem_path), "/proc/%lu/mem", (unsigned long)g_pid);
                       g_mem_fd = open(mem_path, O_RDONLY);
                       if (g_mem_fd < 0) { free(buf); fclose(maps); return 0; }
                   }
+
+                  // Диапазоны перебора
+                  const uintptr_t dictRange[] = {0x10, 0x14, 0x18, 0x1C, 0x20, 0x24, 0x28, 0x2C, 0x30, 0x34, 0x38};
+                  const uintptr_t countRange[] = {0x18, 0x1C, 0x20, 0x24, 0x28, 0x2C, 0x30};
+                  const uintptr_t entriesRange[] = {0x10, 0x14, 0x18, 0x1C, 0x20, 0x24, 0x28};
+                  const uintptr_t healthRange[] = {0x40, 0x44, 0x48, 0x4C, 0x50, 0x54, 0x58, 0x5C, 0x60, 0x64, 0x68};
+                  const uintptr_t mcRange[] = {0x60, 0x64, 0x68, 0x6C, 0x70, 0x74, 0x78, 0x7C, 0x80, 0x84};
 
                   while (fgets(line, sizeof(line), maps)) {
                       if (!strstr(line, "rw-p")) continue;
@@ -561,26 +560,62 @@ jobs:
                           for (size_t i = 0; i + 8 <= (size_t)n; i += 8) {
                               uintptr_t cand = *(uintptr_t*)(buf + i);
                               if (!plausible_ptr(cand)) continue;
-                              uintptr_t dict = 0;
-                              if (!read_mem(cand + dictOff, &dict, sizeof(dict))) continue;
-                              if (!plausible_ptr(dict)) continue;
-                              int count = 0;
-                              if (!read_mem(dict + countOff, &count, sizeof(count))) continue;
-                              if (count < 1 || count > 64) continue;
-                              uintptr_t entries = 0;
-                              if (!read_mem(dict + entriesOff, &entries, sizeof(entries))) continue;
-                              if (!plausible_ptr(entries)) continue;
-                              uintptr_t pc = 0;
-                              if (!read_mem(entries + 0x10, &pc, sizeof(pc))) continue;
-                              if (!plausible_ptr(pc)) continue;
-                              float health = 0;
-                              if (!read_mem(pc + healthOff, &health, sizeof(health))) continue;
-                              if (health < 0.0f || health > 1000.0f) continue;
-                              uintptr_t mc = 0;
-                              if (!read_mem(pc + mcOff, &mc, sizeof(mc))) continue;
-                              if (!plausible_ptr(mc)) continue;
-                              found = cand;
-                              break;
+
+                              for (int di = 0; di < 11 && !found; di++) {
+                                  uintptr_t dict = 0;
+                                  if (!read_mem(cand + dictRange[di], &dict, sizeof(dict))) continue;
+                                  if (!plausible_ptr(dict)) continue;
+
+                                  for (int ci = 0; ci < 7 && !found; ci++) {
+                                      int count = 0;
+                                      if (!read_mem(dict + countRange[ci], &count, sizeof(count))) continue;
+                                      if (count < 1 || count > 64) continue;
+
+                                      for (int ei = 0; ei < 7 && !found; ei++) {
+                                          uintptr_t entries = 0;
+                                          if (!read_mem(dict + entriesRange[ei], &entries, sizeof(entries))) continue;
+                                          if (!plausible_ptr(entries)) continue;
+
+                                          uintptr_t pc = 0;
+                                          if (!read_mem(entries + 0x10, &pc, sizeof(pc))) continue;
+                                          if (!plausible_ptr(pc)) continue;
+
+                                          for (int hi = 0; hi < 11 && !found; hi++) {
+                                              float health = 0;
+                                              if (!read_mem(pc + healthRange[hi], &health, sizeof(health))) continue;
+                                              if (health < 0.0f || health > 1000.0f) continue;
+
+                                              for (int mi = 0; mi < 10 && !found; mi++) {
+                                                  uintptr_t mc = 0;
+                                                  if (!read_mem(pc + mcRange[mi], &mc, sizeof(mc))) continue;
+                                                  if (!plausible_ptr(mc)) continue;
+
+                                                  found = cand;
+                                                  OFF_PM_PLAYERS_DICT = dictRange[di];
+                                                  OFF_DICT_COUNT = countRange[ci];
+                                                  OFF_DICT_ENTRIES = entriesRange[ei];
+                                                  OFF_PC_HEALTH = healthRange[hi];
+                                                  OFF_PC_MOVEMENT = mcRange[mi];
+                                                  OFF_MC_POSITION = 0x10;
+                                                  OFF_PC_TEAM = 0x59;
+                                                  OFF_PC_TRANSFORM = 0;
+                                                  OFF_PC_PHOTON = 0;
+                                                  OFF_PM_LOCAL_PLAYER = 0;
+                                                  OFF_PP_NAME = 0;
+                                                  ENTRY_STRIDE = 0x18;
+                                                  LOGI("PM found @ 0x%lx dict=0x%lx count=0x%lx entries=0x%lx health=0x%lx mc=0x%lx",
+                                                       (unsigned long)found,
+                                                       (unsigned long)OFF_PM_PLAYERS_DICT,
+                                                       (unsigned long)OFF_DICT_COUNT,
+                                                       (unsigned long)OFF_DICT_ENTRIES,
+                                                       (unsigned long)OFF_PC_HEALTH,
+                                                       (unsigned long)OFF_PC_MOVEMENT);
+                                                  break;
+                                              }
+                                          }
+                                      }
+                                  }
+                              }
                           }
                       }
                   }
@@ -589,8 +624,27 @@ jobs:
                   return found;
               }
 
+              void resolve_all_offsets() {
+                  // Начинаем с fallback; скан уточнит
+                  OFF_PM_PLAYERS_DICT = FB_PM_PLAYERS_DICT;
+                  OFF_PM_LOCAL_PLAYER = 0;
+                  OFF_PC_TEAM         = FB_PC_TEAM;
+                  OFF_PC_HEALTH       = FB_PC_HEALTH;
+                  OFF_PC_MOVEMENT     = FB_PC_MOVEMENT;
+                  OFF_PC_TRANSFORM    = 0;
+                  OFF_PC_PHOTON       = 0;
+                  OFF_MC_POSITION     = FB_MC_POSITION;
+                  OFF_PP_NAME         = 0;
+                  OFF_DICT_ENTRIES    = FB_DICT_ENTRIES;
+                  OFF_DICT_COUNT      = FB_DICT_COUNT;
+                  ENTRY_STRIDE        = 0x18;
+                  g_initialized = true;
+                  LOGI("offsets loaded (fallback)");
+              }
+
               uintptr_t g_player_manager = 0;
               bool g_pm_cached = false;
+              uint64_t g_last_scan_ms = 0;
 
               uintptr_t get_player_manager() {
                   if (g_pm_cached) {
@@ -599,52 +653,321 @@ jobs:
                           plausible_ptr(dict)) return g_player_manager;
                       g_pm_cached = false;
                   }
+                  uint64_t now = now_ms();
+                  if (now - g_last_scan_ms < 5000) return 0;
+                  g_last_scan_ms = now;
                   uintptr_t pm = scan_for_player_manager();
-                  if (pm) { g_player_manager = pm; g_pm_cached = true; LOGI("PlayerManager @ 0x%lx", (unsigned long)pm); }
+                  if (pm) { g_player_manager = pm; g_pm_cached = true; }
                   return pm;
               }
 
-              void* esp_thread(void*) {
-                  while (g_running) {
-                      {
-                          std::lock_guard<std::mutex> lk(g_mtx);
-                          if (g_enabled && g_initialized) {
-                              uintptr_t pm = get_player_manager();
-                              if (pm) {
-                                  uintptr_t dict = 0;
-                                  read_mem(pm + OFF_PM_PLAYERS_DICT, &dict, sizeof(dict));
-                                  if (plausible_ptr(dict)) {
-                                      int count = 0;
-                                      read_mem(dict + OFF_DICT_COUNT, &count, sizeof(count));
-                                      uintptr_t entries = 0;
-                                      read_mem(dict + OFF_DICT_ENTRIES, &entries, sizeof(entries));
-                                      if (plausible_ptr(entries) && count > 0 && count <= 64) {
-                                          for (int i = 0; i < count; i++) {
-                                              uintptr_t entry = entries + i * ENTRY_STRIDE;
-                                              uintptr_t pc = 0;
-                                              read_mem(entry + 0x10, &pc, sizeof(pc));
-                                              if (!plausible_ptr(pc)) continue;
-                                              uint8_t team = 0;
-                                              float health = 0;
-                                              uintptr_t mc = 0;
-                                              read_mem(pc + OFF_PC_TEAM, &team, 1);
-                                              read_mem(pc + OFF_PC_HEALTH, &health, sizeof(health));
-                                              read_mem(pc + OFF_PC_MOVEMENT, &mc, sizeof(mc));
-                                              if (plausible_ptr(mc) && health > 0.0f && health <= 1000.0f) {
-                                                  float pos[3];
-                                                  read_mem(mc + OFF_MC_POSITION, pos, sizeof(pos));
-                                                  // координаты для оверлея
-                                              }
-                                          }
-                                      }
+              // ============ Скан Camera ============
+              bool looks_like_camera(uintptr_t addr) {
+                  float nearClip = 0, farClip = 0, fov = 0;
+                  if (!read_mem(addr + 0x0, &nearClip, 4)) return false;
+                  if (!read_mem(addr + 0x4, &farClip, 4)) return false;
+                  if (!read_mem(addr + 0x8, &fov, 4)) return false;
+                  if (nearClip < 0.01f || nearClip > 10.0f) return false;
+                  if (farClip < 50.0f || farClip > 10000.0f) return false;
+                  if (fov < 20.0f || fov > 150.0f) return false;
+                  return true;
+              }
+
+              uintptr_t scan_for_camera() {
+                  char maps_path[64];
+                  snprintf(maps_path, sizeof(maps_path), "/proc/%lu/maps", (unsigned long)g_pid);
+                  FILE* maps = fopen(maps_path, "r");
+                  if (!maps) return 0;
+                  char line[512];
+                  uintptr_t found = 0;
+                  const size_t CHUNK = 0x1000;
+                  uint8_t* buf = (uint8_t*)malloc(CHUNK);
+                  if (!buf) { fclose(maps); return 0; }
+
+                  if (g_mem_fd < 0) {
+                      char mem_path[64];
+                      snprintf(mem_path, sizeof(mem_path), "/proc/%lu/mem", (unsigned long)g_pid);
+                      g_mem_fd = open(mem_path, O_RDONLY);
+                      if (g_mem_fd < 0) { free(buf); fclose(maps); return 0; }
+                  }
+
+                  while (fgets(line, sizeof(line), maps)) {
+                      if (!strstr(line, "rw-p")) continue;
+                      if (strstr(line, "libil2cpp") || strstr(line, "libc") ||
+                          strstr(line, "dalvik") || strstr(line, "boot")) continue;
+                      uintptr_t start = 0, end = 0;
+                      if (sscanf(line, "%lx-%lx", &start, &end) != 2) continue;
+                      size_t size = end - start;
+                      if (size < CHUNK || size > 64ULL * 1024 * 1024) continue;
+                      if (lseek(g_mem_fd, (off_t)start, SEEK_SET) < 0) continue;
+
+                      for (uintptr_t off = 0; off + CHUNK <= size && !found; off += CHUNK) {
+                          ssize_t n = read(g_mem_fd, buf, CHUNK);
+                          if (n < (ssize_t)CHUNK) break;
+                          for (size_t i = 0; i + 12 <= (size_t)n; i += 4) {
+                              float nearClip = *(float*)(buf + i);
+                              float farClip = *(float*)(buf + i + 4);
+                              float fov = *(float*)(buf + i + 8);
+                              if (nearClip < 0.01f || nearClip > 10.0f) continue;
+                              if (farClip < 50.0f || farClip > 10000.0f) continue;
+                              if (fov < 20.0f || fov > 150.0f) continue;
+                              if (looks_like_camera(start + off + i)) {
+                                  found = start + off + i;
+                                  break;
+                              }
+                          }
+                      }
+                  }
+                  free(buf);
+                  fclose(maps);
+                  return found;
+              }
+
+              bool read_matrix_from_camera(uintptr_t cam, float* out) {
+                  for (uintptr_t off = 0; off < 0x200; off += 4) {
+                      float m[16];
+                      if (!read_mem(cam + off, m, sizeof(m))) continue;
+                      if (fabsf(m[15] - 1.0f) < 1e-3f &&
+                          fabsf(m[3]) < 1e-3f && fabsf(m[7]) < 1e-3f && fabsf(m[11]) < 1e-3f &&
+                          (fabsf(m[0]) > 1e-3f || fabsf(m[5]) > 1e-3f)) {
+                          memcpy(out, m, sizeof(m));
+                          return true;
+                      }
+                  }
+                  return false;
+              }
+
+              bool update_view_proj() {
+                  if (g_camera_cached && g_camera_instance) {
+                      float m[16];
+                      if (read_matrix_from_camera(g_camera_instance, m)) {
+                          memcpy(g_viewProj, m, sizeof(m));
+                          return true;
+                      }
+                      g_camera_cached = false;
+                  }
+                  uintptr_t cam = scan_for_camera();
+                  if (!cam) return false;
+                  g_camera_instance = cam;
+                  g_camera_cached = true;
+                  LOGI("Camera @ 0x%lx", (unsigned long)cam);
+                  float m[16];
+                  if (read_matrix_from_camera(cam, m)) {
+                      memcpy(g_viewProj, m, sizeof(m));
+                      return true;
+                  }
+                  return false;
+              }
+
+              bool world_to_screen(float wx, float wy, float wz, float* sx, float* sy) {
+                  float x = wx, y = wy, z = wz;
+                  float w = g_viewProj[3]*x + g_viewProj[7]*y + g_viewProj[11]*z + g_viewProj[15];
+                  if (fabsf(w) < 0.01f) return false;
+                  float nx = (g_viewProj[0]*x + g_viewProj[4]*y + g_viewProj[8]*z + g_viewProj[12]) / w;
+                  float ny = (g_viewProj[1]*x + g_viewProj[5]*y + g_viewProj[9]*z + g_viewProj[13]) / w;
+                  *sx = (nx * 0.5f + 0.5f) * g_width;
+                  *sy = (1.0f - (ny * 0.5f + 0.5f)) * g_height;
+                  return true;
+              }
+
+              // ============ GL ============
+              const char* VS =
+                  "attribute vec3 aPos;\n"
+                  "attribute vec4 aColor;\n"
+                  "uniform vec2 uRes;\n"
+                  "varying vec4 vColor;\n"
+                  "void main() {\n"
+                  "  vec2 p = aPos.xy / uRes * 2.0 - 1.0;\n"
+                  "  gl_Position = vec4(p.x, -p.y, 0.0, 1.0);\n"
+                  "  vColor = aColor;\n"
+                  "}\n";
+
+              const char* FS =
+                  "precision mediump float;\n"
+                  "varying vec4 vColor;\n"
+                  "void main() { gl_FragColor = vColor; }\n";
+
+              GLuint compile(GLenum type, const char* src) {
+                  GLuint s = glCreateShader(type);
+                  glShaderSource(s, 1, &src, nullptr);
+                  glCompileShader(s);
+                  GLint ok = 0;
+                  glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+                  if (!ok) {
+                      char log[512];
+                      glGetShaderInfoLog(s, sizeof(log), nullptr, log);
+                      LOGI("shader err: %s", log);
+                  }
+                  return s;
+              }
+
+              void init_gl() {
+                  GLuint vs = compile(GL_VERTEX_SHADER, VS);
+                  GLuint fs = compile(GL_FRAGMENT_SHADER, FS);
+                  g_program = glCreateProgram();
+                  glAttachShader(g_program, vs);
+                  glAttachShader(g_program, fs);
+                  glLinkProgram(g_program);
+                  glDeleteShader(vs);
+                  glDeleteShader(fs);
+                  g_attrPos = glGetAttribLocation(g_program, "aPos");
+                  g_colorLoc = glGetAttribLocation(g_program, "aColor");
+                  g_resLoc = glGetUniformLocation(g_program, "uRes");
+                  glGenBuffers(1, &g_vbo);
+                  LOGI("GL initialized");
+              }
+
+              struct Vertex { float x, y, z; float r, g, b, a; };
+
+              void draw_rect(float x, float y, float w, float h, float r, float g, float b, float a) {
+                  Vertex v[6] = {
+                      {x, y, 0, r,g,b,a}, {x+w, y, 0, r,g,b,a}, {x, y+h, 0, r,g,b,a},
+                      {x+w, y, 0, r,g,b,a}, {x+w, y+h, 0, r,g,b,a}, {x, y+h, 0, r,g,b,a}
+                  };
+                  glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_DYNAMIC_DRAW);
+                  glDrawArrays(GL_TRIANGLES, 0, 6);
+              }
+
+              void draw_line(float x1, float y1, float x2, float y2, float r, float g, float b, float a) {
+                  float dx = x2 - x1, dy = y2 - y1;
+                  float len = sqrtf(dx*dx + dy*dy);
+                  if (len < 1e-3f) return;
+                  float nx = -dy / len * 1.5f;
+                  float ny = dx / len * 1.5f;
+                  Vertex v[6] = {
+                      {x1+nx, y1+ny, 0, r,g,b,a}, {x1-nx, y1-ny, 0, r,g,b,a}, {x2+nx, y2+ny, 0, r,g,b,a},
+                      {x1-nx, y1-ny, 0, r,g,b,a}, {x2-nx, y2-ny, 0, r,g,b,a}, {x2+nx, y2+ny, 0, r,g,b,a}
+                  };
+                  glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_DYNAMIC_DRAW);
+                  glDrawArrays(GL_TRIANGLES, 0, 6);
+              }
+
+              void render_esp() {
+                  if (!g_enabled || !g_initialized) return;
+                  if (g_display == EGL_NO_DISPLAY || g_surface == EGL_NO_SURFACE) return;
+
+                  eglMakeCurrent(g_display, g_surface, g_surface, g_context);
+                  glViewport(0, 0, g_width, g_height);
+                  glClearColor(0, 0, 0, 0);
+                  glClear(GL_COLOR_BUFFER_BIT);
+
+                  glUseProgram(g_program);
+                  glUniform2f(g_resLoc, (float)g_width, (float)g_height);
+                  glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+                  glEnableVertexAttribArray(g_attrPos);
+                  glEnableVertexAttribArray(g_colorLoc);
+                  glVertexAttribPointer(g_attrPos, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)0);
+                  glVertexAttribPointer(g_colorLoc, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)(3*sizeof(float)));
+
+                  glEnable(GL_BLEND);
+                  glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+                  update_view_proj();
+
+                  uintptr_t pm = get_player_manager();
+                  if (pm) {
+                      uintptr_t dict = 0;
+                      read_mem(pm + OFF_PM_PLAYERS_DICT, &dict, sizeof(dict));
+                      if (plausible_ptr(dict)) {
+                          int count = 0;
+                          read_mem(dict + OFF_DICT_COUNT, &count, sizeof(count));
+                          uintptr_t entries = 0;
+                          read_mem(dict + OFF_DICT_ENTRIES, &entries, sizeof(entries));
+                          if (plausible_ptr(entries) && count > 0 && count <= 64) {
+                              for (int i = 0; i < count; i++) {
+                                  uintptr_t entry = entries + i * ENTRY_STRIDE;
+                                  uintptr_t pc = 0;
+                                  read_mem(entry + 0x10, &pc, sizeof(pc));
+                                  if (!plausible_ptr(pc)) continue;
+                                  uint8_t team = 0;
+                                  float health = 0;
+                                  uintptr_t mc = 0;
+                                  read_mem(pc + OFF_PC_TEAM, &team, 1);
+                                  read_mem(pc + OFF_PC_HEALTH, &health, sizeof(health));
+                                  read_mem(pc + OFF_PC_MOVEMENT, &mc, sizeof(mc));
+                                  if (!plausible_ptr(mc) || health <= 0.0f) continue;
+                                  float pos[3];
+                                  read_mem(mc + OFF_MC_POSITION, pos, sizeof(pos));
+                                  float sx, sy;
+                                  if (!world_to_screen(pos[0], pos[1], pos[2], &sx, &sy)) continue;
+
+                                  if (g_box) {
+                                      float bw = 60, bh = 120;
+                                      draw_rect(sx - bw/2, sy - bh, bw, bh, 1.0f, 0.0f, 0.0f, 0.9f);
+                                  }
+                                  if (g_line) {
+                                      draw_line(g_width/2.0f, (float)g_height, sx, sy, 0.0f, 1.0f, 0.0f, 0.9f);
                                   }
                               }
                           }
                       }
+                  }
+
+                  glDisableVertexAttribArray(g_attrPos);
+                  glDisableVertexAttribArray(g_colorLoc);
+                  eglSwapBuffers(g_display, g_surface);
+              }
+
+              void* render_thread(void*) {
+                  while (g_running) {
+                      render_esp();
                       usleep(16000);
                   }
                   return nullptr;
               }
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_bulba_dlc_BulbaDLC_1all_00024EspBridge_onSurfaceCreated(JNIEnv* env, jclass, jobject holder) {
+              std::lock_guard<std::mutex> lk(g_mtx);
+              jclass cls = env->GetObjectClass(holder);
+              jmethodID mid = env->GetMethodID(cls, "getSurface", "()Landroid/view/Surface;");
+              jobject surface = env->CallObjectMethod(holder, mid);
+              g_window = ANativeWindow_fromSurface(env, surface);
+              if (!g_window) { LOGI("ANativeWindow null"); return; }
+              g_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+              eglInitialize(g_display, nullptr, nullptr);
+              const EGLint configAttribs[] = {
+                  EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+                  EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+                  EGL_NONE
+              };
+              EGLConfig config; EGLint numConfigs;
+              eglChooseConfig(g_display, configAttribs, &config, 1, &numConfigs);
+              const EGLint ctxAttribs[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+              g_context = eglCreateContext(g_display, config, EGL_NO_CONTEXT, ctxAttribs);
+              g_surface = eglCreateWindowSurface(g_display, config, g_window, nullptr);
+              eglMakeCurrent(g_display, g_surface, g_surface, g_context);
+              init_gl();
+              LOGI("surface created");
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_bulba_dlc_BulbaDLC_1all_00024EspBridge_onSurfaceChanged(JNIEnv*, jclass, jint w, jint h) {
+              std::lock_guard<std::mutex> lk(g_mtx);
+              g_width = w; g_height = h;
+              LOGI("surface %dx%d", w, h);
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_bulba_dlc_BulbaDLC_1all_00024EspBridge_onSurfaceDestroyed(JNIEnv*, jclass) {
+              std::lock_guard<std::mutex> lk(g_mtx);
+              if (g_display != EGL_NO_DISPLAY) {
+                  eglMakeCurrent(g_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+                  if (g_surface != EGL_NO_SURFACE) eglDestroySurface(g_display, g_surface);
+                  if (g_context != EGL_NO_CONTEXT) eglDestroyContext(g_display, g_context);
+                  eglTerminate(g_display);
+                  g_display = EGL_NO_DISPLAY;
+                  g_surface = EGL_NO_SURFACE;
+                  g_context = EGL_NO_CONTEXT;
+              }
+              if (g_window) { ANativeWindow_release(g_window); g_window = nullptr; }
+              LOGI("surface destroyed");
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_bulba_dlc_BulbaDLC_1all_00024EspBridge_renderFrame(JNIEnv*, jclass) {
+              render_esp();
           }
 
           extern "C" JNIEXPORT void JNICALL
@@ -653,6 +976,9 @@ jobs:
               g_pid = (uintptr_t)pid;
               g_pm_cached = false;
               g_player_manager = 0;
+              g_last_scan_ms = 0;
+              g_camera_cached = false;
+              g_camera_instance = 0;
               if (g_mem_fd >= 0) { close(g_mem_fd); g_mem_fd = -1; }
               LOGI("game pid set to %d", pid);
           }
@@ -662,21 +988,9 @@ jobs:
               std::lock_guard<std::mutex> lk(g_mtx);
               if (g_running) return;
               g_running = true;
-              if (load_il2cpp_api()) {
-                  resolve_all_offsets();
-              } else {
-                  OFF_PM_PLAYERS_DICT = FALLBACK_PM_PLAYERS_DICT;
-                  OFF_PC_TEAM = FALLBACK_PC_TEAM;
-                  OFF_PC_HEALTH = FALLBACK_PC_HEALTH;
-                  OFF_PC_MOVEMENT = FALLBACK_PC_MOVEMENT;
-                  OFF_MC_POSITION = FALLBACK_MC_POSITION;
-                  OFF_DICT_ENTRIES = FALLBACK_DICT_ENTRIES;
-                  OFF_DICT_COUNT = FALLBACK_DICT_COUNT;
-                  g_initialized = true;
-                  LOGI("il2cpp api unavailable, using fallback offsets");
-              }
+              resolve_all_offsets();
               pthread_t th;
-              pthread_create(&th, nullptr, esp_thread, nullptr);
+              pthread_create(&th, nullptr, render_thread, nullptr);
               pthread_detach(th);
               LOGI("esp started, pid=%lu", (unsigned long)g_pid);
           }
@@ -717,7 +1031,7 @@ jobs:
           EOF
 
       - name: Build APK
-        run: gradle assembleDebug --no-daemon
+        run: ./gradlew assembleDebug --no-daemon
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
