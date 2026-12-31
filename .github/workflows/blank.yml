@@ -1,9 +1,14 @@
-name: Build Bulba DLC APK
+name: Build StandLeo Lite Bulba Mod
 
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      apk_url:
+        description: 'Yandex.Disk public link to base.apk'
+        required: false
+        default: 'https://disk.yandex.ru/d/dsQ6Ld7uOYoNfw'
 
 jobs:
   build:
@@ -22,19 +27,66 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
         with:
-          packages: 'platform-tools ndk;26.1.10909125'
+          packages: 'platform-tools ndk;26.1.10909125 build-tools;34.0.0'
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.5'
 
-      - name: Create project files
+      - name: Install apktool
         run: |
-          mkdir -p app/src/main/java/com/bulba/dlc
-          mkdir -p app/src/main/jni
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq apktool zipalign
+          apktool --version || true
 
-          cat > settings.gradle <<'EOF'
+      - name: Download base.apk from Yandex.Disk
+        run: |
+          mkdir -p apk
+          PUBLIC_KEY="${{ github.event.inputs.apk_url }}"
+          if [ -z "$PUBLIC_KEY" ]; then PUBLIC_KEY="https://disk.yandex.ru/d/dsQ6Ld7uOYoNfw"; fi
+          echo "Public key: $PUBLIC_KEY"
+
+          RESP=$(curl -s "https://cloud-api.yandex.net/v1/disk/public/resources/download?public_key=${PUBLIC_KEY}")
+          echo "API response: $RESP"
+          HREF=$(echo "$RESP" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('href',''))" 2>/dev/null || true)
+
+          if [ -n "$HREF" ]; then
+            echo "Direct href obtained, downloading..."
+            curl -L -o apk/base.apk "$HREF"
+          else
+            echo "No direct href, trying folder listing..."
+            LIST=$(curl -s "https://cloud-api.yandex.net/v1/disk/public/resources?public_key=${PUBLIC_KEY}&limit=100")
+            echo "Folder listing: $LIST"
+            FILE_PATH=$(echo "$LIST" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+items = d.get('_embedded', {}).get('items', [])
+for it in items:
+    name = it.get('name', '').lower()
+    if name.endswith('.apk'):
+        print(it.get('path', ''))
+        break
+" 2>/dev/null || true)
+            if [ -n "$FILE_PATH" ]; then
+              HREF2=$(curl -s "https://cloud-api.yandex.net/v1/disk/public/resources/download?public_key=${PUBLIC_KEY}&path=${FILE_PATH}")
+              HREF3=$(echo "$HREF2" | python3 -c "import sys,json; print(json.load(sys.stdin).get('href',''))" 2>/dev/null || true)
+              curl -L -o apk/base.apk "$HREF3"
+            else
+              echo "ERROR: could not find base.apk on Yandex.Disk"
+              exit 1
+            fi
+          fi
+
+          ls -la apk/base.apk
+          file apk/base.apk || true
+
+      - name: Create mod project files
+        run: |
+          mkdir -p mod/src/main/jni
+          mkdir -p mod/src/main/java/com/bulba/mod
+
+          cat > mod/settings.gradle <<'EOF'
           pluginManagement {
               repositories { google(); mavenCentral(); gradlePluginPortal() }
           }
@@ -42,35 +94,21 @@ jobs:
               repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
               repositories { google(); mavenCentral() }
           }
-          rootProject.name = "BulbaDLC"
-          include ':app'
+          rootProject.name = "BulbaMod"
           EOF
 
-          cat > build.gradle <<'EOF'
+          cat > mod/build.gradle <<'EOF'
           plugins {
-              id 'com.android.application' version '8.2.2' apply false
+              id 'com.android.library' version '8.2.2'
           }
-          EOF
-
-          cat > gradle.properties <<'EOF'
-          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
-          android.useAndroidX=true
-          android.nonTransitiveRClass=true
-          EOF
-
-          cat > app/build.gradle <<'EOF'
-          plugins { id 'com.android.application' }
           android {
-              namespace 'com.bulba.dlc'
+              namespace 'com.bulba.mod'
               compileSdk 34
               ndkVersion "26.1.10909125"
               defaultConfig {
-                  applicationId "com.bulba.dlc"
                   minSdk 23
                   targetSdk 34
-                  versionCode 1
-                  versionName "1.0"
-                  ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
+                  ndk { abiFilters 'arm64-v8a' }
               }
               externalNativeBuild {
                   cmake { path "src/main/jni/CMakeLists.txt"; version "3.22.1" }
@@ -80,361 +118,29 @@ jobs:
                   targetCompatibility JavaVersion.VERSION_17
               }
           }
-          dependencies {
-              implementation 'androidx.appcompat:appcompat:1.6.1'
-              implementation 'com.google.android.material:material:1.11.0'
-          }
           EOF
 
-          cat > app/src/main/AndroidManifest.xml <<'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
-              <uses-permission android:name="android.permission.INTERNET"/>
-              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>
-              <application android:allowBackup="false" android:label="Bulba DLC"
-                  android:theme="@style/Theme.MaterialComponents.DayNight.NoActionBar">
-                  <activity android:name=".BulbaDLC_all$KeyActivity" android:exported="true">
-                      <intent-filter>
-                          <action android:name="android.intent.action.MAIN"/>
-                          <category android:name="android.intent.category.LAUNCHER"/>
-                      </intent-filter>
-                  </activity>
-                  <activity android:name=".BulbaDLC_all$MainActivity" android:exported="false"/>
-                  <service android:name=".BulbaDLC_all$OverlayService" android:exported="false"/>
-              </application>
-          </manifest>
+          cat > mod/gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
           EOF
 
-          cat > app/src/main/java/com/bulba/dlc/BulbaDLC_all.java <<'EOF'
-          package com.bulba.dlc;
-
-          import android.app.ActivityManager;
-          import android.app.Notification;
-          import android.app.NotificationChannel;
-          import android.app.NotificationManager;
-          import android.app.Service;
-          import android.content.Context;
-          import android.content.Intent;
-          import android.graphics.Color;
-          import android.graphics.PixelFormat;
-          import android.net.Uri;
-          import android.os.Build;
-          import android.os.Bundle;
-          import android.os.IBinder;
-          import android.provider.Settings;
-          import android.view.Gravity;
-          import android.view.MotionEvent;
-          import android.view.SurfaceHolder;
-          import android.view.SurfaceView;
-          import android.view.View;
-          import android.view.WindowManager;
-          import android.widget.*;
-          import androidx.annotation.Nullable;
-          import androidx.appcompat.app.AppCompatActivity;
-          import androidx.core.content.ContextCompat;
-          import java.util.List;
-
-          public class BulbaDLC_all {
-
-              public static class EspBridge {
-                  static { System.loadLibrary("esp_core"); }
-                  public static native void start();
-                  public static native void stop();
-                  public static native void setEnabled(boolean on);
-                  public static native void setLine(boolean on);
-                  public static native void setBox(boolean on);
-                  public static native boolean isEnabled();
-                  public static native void setGamePid(int pid);
-                  public static native void onSurfaceCreated(SurfaceHolder holder);
-                  public static native void onSurfaceChanged(int w, int h);
-                  public static native void onSurfaceDestroyed();
-                  public static native void renderFrame();
-              }
-
-              public static class KeyActivity extends AppCompatActivity {
-                  private static final String EXPECTED = "bulba_dlc_standrise";
-                  @Override protected void onCreate(Bundle b) {
-                      super.onCreate(b);
-                      LinearLayout root = new LinearLayout(this);
-                      root.setOrientation(LinearLayout.VERTICAL);
-                      root.setGravity(Gravity.CENTER);
-                      root.setPadding(48,48,48,48);
-                      TextView label = new TextView(this);
-                      label.setText("key");
-                      label.setTextSize(22);
-                      root.addView(label);
-                      EditText input = new EditText(this);
-                      input.setHint("введи ключ");
-                      root.addView(input);
-                      Button btn = new Button(this);
-                      btn.setText("ВОЙТИ");
-                      btn.setOnClickListener(v -> {
-                          if (EXPECTED.equals(input.getText().toString().trim())) {
-                              startActivity(new Intent(this, MainActivity.class));
-                              finish();
-                          } else {
-                              Toast.makeText(this, "Неверный ключ", Toast.LENGTH_SHORT).show();
-                          }
-                      });
-                      root.addView(btn);
-                      setContentView(root);
-                  }
-              }
-
-              public static class MainActivity extends AppCompatActivity {
-                  @Override protected void onCreate(Bundle b) {
-                      super.onCreate(b);
-                      LinearLayout root = new LinearLayout(this);
-                      root.setOrientation(LinearLayout.VERTICAL);
-                      root.setGravity(Gravity.CENTER);
-                      root.setPadding(48,48,48,48);
-                      Button start = new Button(this);
-                      start.setText("СТАРТ 1");
-                      start.setOnClickListener(v -> {
-                          if (!Settings.canDrawOverlays(this)) {
-                              Toast.makeText(this, "Разреши оверлей", Toast.LENGTH_SHORT).show();
-                              startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                      Uri.parse("package:" + getPackageName())));
-                              return;
-                          }
-                          int pid = findGamePid();
-                          if (pid <= 0) {
-                              Toast.makeText(this, "StandLeo Lite не запущен", Toast.LENGTH_SHORT).show();
-                              return;
-                          }
-                          Intent svc = new Intent(this, OverlayService.class);
-                          svc.putExtra("game_pid", pid);
-                          ContextCompat.startForegroundService(this, svc);
-                          Toast.makeText(this, "Bulba DLC запущен (PID " + pid + ")", Toast.LENGTH_SHORT).show();
-                      });
-                      root.addView(start);
-                      setContentView(root);
-                  }
-
-                  private int findGamePid() {
-                      try {
-                          ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
-                          List<ActivityManager.RunningAppProcessInfo> procs = am.getRunningAppProcesses();
-                          if (procs != null) {
-                              for (ActivityManager.RunningAppProcessInfo p : procs) {
-                                  String n = p.processName.toLowerCase();
-                                  if (n.contains("standleo") || n.contains("standleo-lite")) return p.pid;
-                              }
-                          }
-                      } catch (Exception ignored) {}
-                      return -1;
-                  }
-              }
-
-              public static class OverlayService extends Service {
-                  private WindowManager wm;
-                  private View floatBtn, menuView;
-                  private SurfaceView espView;
-                  private WindowManager.LayoutParams floatParams;
-                  private boolean menuOpen = false;
-                  private CheckBox cbEnabled, cbLine, cbBox;
-                  private boolean espStarted = false;
-
-                  @Nullable @Override public IBinder onBind(Intent i) { return null; }
-
-                  @Override public void onCreate() {
-                      super.onCreate();
-                      startForegroundNotification();
-                      wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-                      createEspSurface();
-                      createFloatButton();
-                      createMenu();
-                  }
-
-                  @Override public int onStartCommand(Intent intent, int flags, int startId) {
-                      if (intent != null && !espStarted) {
-                          int pid = intent.getIntExtra("game_pid", -1);
-                          if (pid > 0) {
-                              EspBridge.setGamePid(pid);
-                              EspBridge.start();
-                              espStarted = true;
-                          }
-                      }
-                      return START_STICKY;
-                  }
-
-                  private void startForegroundNotification() {
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                          NotificationChannel ch = new NotificationChannel(
-                                  "bulba", "Bulba DLC", NotificationManager.IMPORTANCE_LOW);
-                          NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-                          if (nm != null) nm.createNotificationChannel(ch);
-                          Notification n = new Notification.Builder(this, "bulba")
-                                  .setContentTitle("Bulba DLC")
-                                  .setContentText("ESP active")
-                                  .setSmallIcon(android.R.drawable.ic_menu_info_details)
-                                  .build();
-                          startForeground(1, n);
-                      } else {
-                          Notification n = new Notification.Builder(this)
-                                  .setContentTitle("Bulba DLC")
-                                  .setContentText("ESP active")
-                                  .setSmallIcon(android.R.drawable.ic_menu_info_details)
-                                  .build();
-                          startForeground(1, n);
-                      }
-                  }
-
-                  private int overlayType() {
-                      return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                              ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                              : WindowManager.LayoutParams.TYPE_PHONE;
-                  }
-
-                  private void createEspSurface() {
-                      espView = new SurfaceView(this);
-                      espView.setZOrderMediaOverlay(true);
-                      espView.getHolder().setFormat(PixelFormat.TRANSLUCENT);
-                      espView.getHolder().addCallback(new SurfaceHolder.Callback() {
-                          @Override public void surfaceCreated(SurfaceHolder h) {
-                              EspBridge.onSurfaceCreated(h);
-                          }
-                          @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int ht) {
-                              EspBridge.onSurfaceChanged(w, ht);
-                          }
-                          @Override public void surfaceDestroyed(SurfaceHolder h) {
-                              EspBridge.onSurfaceDestroyed();
-                          }
-                      });
-                      WindowManager.LayoutParams p = new WindowManager.LayoutParams(
-                              WindowManager.LayoutParams.MATCH_PARENT,
-                              WindowManager.LayoutParams.MATCH_PARENT,
-                              overlayType(),
-                              WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE |
-                              WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE |
-                              WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                              PixelFormat.TRANSLUCENT);
-                      p.gravity = Gravity.TOP | Gravity.START;
-                      wm.addView(espView, p);
-                  }
-
-                  private void createFloatButton() {
-                      floatBtn = new View(this);
-                      floatBtn.setBackgroundColor(Color.BLACK);
-                      floatParams = new WindowManager.LayoutParams(80, 80, overlayType(),
-                              WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
-                      floatParams.gravity = Gravity.TOP | Gravity.START;
-                      floatParams.x = 100; floatParams.y = 200;
-                      floatBtn.setOnTouchListener(new DragTouchListener(floatParams, floatBtn));
-                      floatBtn.setOnClickListener(v -> toggleMenu());
-                      wm.addView(floatBtn, floatParams);
-                  }
-
-                  private void createMenu() {
-                      LinearLayout root = new LinearLayout(this);
-                      root.setOrientation(LinearLayout.VERTICAL);
-                      root.setBackgroundColor(Color.parseColor("#CC000000"));
-                      root.setPadding(24,24,24,24);
-                      TextView title = new TextView(this);
-                      title.setText("bulba_dlc_standrise");
-                      title.setTextColor(Color.WHITE);
-                      title.setTextSize(16);
-                      root.addView(title);
-                      cbEnabled = new CheckBox(this);
-                      cbEnabled.setText("ESP ON");
-                      cbEnabled.setTextColor(Color.WHITE);
-                      cbEnabled.setOnCheckedChangeListener((btn, checked) -> {
-                          if (!checked && (cbLine.isChecked() || cbBox.isChecked())) {
-                              btn.setChecked(true); return;
-                          }
-                          EspBridge.setEnabled(checked);
-                      });
-                      root.addView(cbEnabled);
-                      cbLine = new CheckBox(this);
-                      cbLine.setText("ESP LINE");
-                      cbLine.setTextColor(Color.WHITE);
-                      cbLine.setOnCheckedChangeListener((btn, checked) -> {
-                          if (checked && !cbEnabled.isChecked()) { btn.setChecked(false); return; }
-                          EspBridge.setLine(checked);
-                      });
-                      root.addView(cbLine);
-                      cbBox = new CheckBox(this);
-                      cbBox.setText("ESP BOX");
-                      cbBox.setTextColor(Color.WHITE);
-                      cbBox.setOnCheckedChangeListener((btn, checked) -> {
-                          if (checked && !cbEnabled.isChecked()) { btn.setChecked(false); return; }
-                          EspBridge.setBox(checked);
-                      });
-                      root.addView(cbBox);
-                      WindowManager.LayoutParams p = new WindowManager.LayoutParams(
-                              WindowManager.LayoutParams.WRAP_CONTENT,
-                              WindowManager.LayoutParams.WRAP_CONTENT,
-                              overlayType(),
-                              WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-                              PixelFormat.TRANSLUCENT);
-                      p.gravity = Gravity.TOP | Gravity.START;
-                      p.x = 200; p.y = 400;
-                      root.setOnTouchListener(new DragTouchListener(p, root));
-                      menuView = root;
-                      menuView.setVisibility(View.GONE);
-                      wm.addView(menuView, p);
-                  }
-
-                  private void toggleMenu() {
-                      menuOpen = !menuOpen;
-                      menuView.setVisibility(menuOpen ? View.VISIBLE : View.GONE);
-                  }
-
-                  private class DragTouchListener implements View.OnTouchListener {
-                      private final WindowManager.LayoutParams params;
-                      private final View target;
-                      private int initialX, initialY;
-                      private float touchX, touchY;
-                      DragTouchListener(WindowManager.LayoutParams p, View t) {
-                          this.params = p; this.target = t;
-                      }
-                      @Override public boolean onTouch(View v, MotionEvent e) {
-                          switch (e.getAction()) {
-                              case MotionEvent.ACTION_DOWN:
-                                  initialX = params.x; initialY = params.y;
-                                  touchX = e.getRawX(); touchY = e.getRawY();
-                                  return false;
-                              case MotionEvent.ACTION_MOVE:
-                                  params.x = initialX + (int)(e.getRawX() - touchX);
-                                  params.y = initialY + (int)(e.getRawY() - touchY);
-                                  wm.updateViewLayout(target, params);
-                                  return true;
-                          }
-                          return false;
-                      }
-                  }
-
-                  @Override public void onDestroy() {
-                      super.onDestroy();
-                      EspBridge.stop();
-                      if (floatBtn != null) wm.removeView(floatBtn);
-                      if (menuView != null) wm.removeView(menuView);
-                      if (espView != null) wm.removeView(espView);
-                  }
-              }
-          }
-          EOF
-
-          cat > app/src/main/jni/CMakeLists.txt <<'EOF'
+          cat > mod/src/main/jni/CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.22.1)
-          project(esp_core CXX)
-          add_library(esp_core SHARED esp_core.cpp)
-          target_link_libraries(esp_core log dl GLESv2 android EGL)
-          target_compile_options(esp_core PRIVATE -O2 -Wall)
+          project(bulba_menu CXX)
+          add_library(bulba_menu SHARED bulba_menu.cpp)
+          target_link_libraries(bulba_menu log dl GLESv2 android EGL)
+          target_compile_options(bulba_menu PRIVATE -O2 -Wall)
           EOF
 
-          cat > app/src/main/jni/esp_core.cpp <<'EOF'
+          cat > mod/src/main/jni/bulba_menu.cpp <<'EOF'
           #include <jni.h>
           #include <android/log.h>
-          #include <android/native_window_jni.h>
           #include <dlfcn.h>
           #include <cstdint>
           #include <cstring>
           #include <cstdio>
           #include <cstdlib>
-          #include <string>
           #include <mutex>
           #include <unistd.h>
           #include <sys/uio.h>
@@ -445,15 +151,15 @@ jobs:
           #include <GLES2/gl2.h>
           #include <EGL/egl.h>
 
-          #define TAG "BulbaDLC"
+          #define TAG "BulbaMod"
           #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 
           namespace {
               std::mutex g_mtx;
               bool g_enabled = false, g_line = false, g_box = false, g_running = false;
-              uintptr_t g_pid = 0;
               bool g_initialized = false;
               int g_mem_fd = -1;
+              uintptr_t g_pid = 0;
 
               EGLDisplay g_display = EGL_NO_DISPLAY;
               EGLSurface g_surface = EGL_NO_SURFACE;
@@ -461,43 +167,27 @@ jobs:
               ANativeWindow* g_window = nullptr;
               int g_width = 0, g_height = 0;
 
-              GLuint g_program = 0;
-              GLuint g_vbo = 0;
-              GLint g_attrPos = -1;
-              GLint g_colorLoc = -1;
-              GLint g_resLoc = -1;
+              GLuint g_program = 0, g_vbo = 0;
+              GLint g_attrPos = -1, g_colorLoc = -1, g_resLoc = -1;
 
-              uintptr_t OFF_PM_PLAYERS_DICT = 0;
-              uintptr_t OFF_PM_LOCAL_PLAYER = 0;
-              uintptr_t OFF_PC_TEAM         = 0;
-              uintptr_t OFF_PC_HEALTH       = 0;
-              uintptr_t OFF_PC_MOVEMENT     = 0;
-              uintptr_t OFF_PC_TRANSFORM    = 0;
-              uintptr_t OFF_PC_PHOTON       = 0;
-              uintptr_t OFF_MC_POSITION     = 0;
-              uintptr_t OFF_PP_NAME         = 0;
-              uintptr_t OFF_DICT_ENTRIES    = 0;
-              uintptr_t OFF_DICT_COUNT      = 0;
-              uintptr_t ENTRY_STRIDE        = 0x18;
-
-              constexpr uintptr_t FB_PM_PLAYERS_DICT = 0x20;
-              constexpr uintptr_t FB_PC_TEAM         = 0x59;
-              constexpr uintptr_t FB_PC_HEALTH       = 0x5C;
-              constexpr uintptr_t FB_PC_MOVEMENT     = 0x78;
-              constexpr uintptr_t FB_MC_POSITION     = 0x10;
-              constexpr uintptr_t FB_DICT_ENTRIES    = 0x18;
-              constexpr uintptr_t FB_DICT_COUNT      = 0x20;
+              // Оффсеты — заполняются сканом, никаких fallback из других билдов
+              uintptr_t OFF_PM_DICT = 0;
+              uintptr_t OFF_PC_TEAM = 0;
+              uintptr_t OFF_PC_HEALTH = 0;
+              uintptr_t OFF_PC_MC = 0;
+              uintptr_t OFF_MC_POS = 0;
+              uintptr_t OFF_DICT_ENTRIES = 0;
+              uintptr_t OFF_DICT_COUNT = 0;
+              uintptr_t ENTRY_STRIDE = 0;
 
               float g_viewProj[16] = {0};
-              uintptr_t g_camera_instance = 0;
-              bool g_camera_cached = false;
+              uintptr_t g_pm = 0;
+              bool g_pm_cached = false;
+              uint64_t g_last_scan_ms = 0;
 
-              bool plausible_ptr(uintptr_t p) {
-                  return p >= 0x10000000ULL && p <= 0x7fffffffffffULL;
-              }
+              bool plausible(uintptr_t p) { return p >= 0x10000000ULL && p <= 0x7fffffffffffULL; }
 
               bool read_mem(uintptr_t addr, void* buf, size_t sz) {
-                  if (!g_pid) return false;
                   struct iovec local = { buf, sz };
                   struct iovec remote = { (void*)addr, sz };
                   ssize_t n = process_vm_readv((pid_t)g_pid, &local, 1, &remote, 1, 0);
@@ -509,8 +199,7 @@ jobs:
                   }
                   if (g_mem_fd < 0) return false;
                   if (lseek(g_mem_fd, (off_t)addr, SEEK_SET) < 0) return false;
-                  ssize_t r = read(g_mem_fd, buf, sz);
-                  return r == (ssize_t)sz;
+                  return read(g_mem_fd, buf, sz) == (ssize_t)sz;
               }
 
               uint64_t now_ms() {
@@ -519,98 +208,104 @@ jobs:
                   return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
               }
 
-              uintptr_t scan_for_player_manager() {
-                  char maps_path[64];
-                  snprintf(maps_path, sizeof(maps_path), "/proc/%lu/maps", (unsigned long)g_pid);
-                  FILE* maps = fopen(maps_path, "r");
-                  if (!maps) return 0;
+              // Скан PlayerManager с перебором смещений — не привязан к билду
+              uintptr_t scan_pm() {
+                  char path[64];
+                  snprintf(path, sizeof(path), "/proc/%lu/maps", (unsigned long)g_pid);
+                  FILE* f = fopen(path, "r");
+                  if (!f) return 0;
                   char line[512];
                   uintptr_t found = 0;
-                  const size_t CHUNK = 0x1000;
-                  uint8_t* buf = (uint8_t*)malloc(CHUNK);
-                  if (!buf) { fclose(maps); return 0; }
-
+                  const size_t CH = 0x1000;
+                  uint8_t* buf = (uint8_t*)malloc(CH);
+                  if (!buf) { fclose(f); return 0; }
                   if (g_mem_fd < 0) {
-                      char mem_path[64];
-                      snprintf(mem_path, sizeof(mem_path), "/proc/%lu/mem", (unsigned long)g_pid);
-                      g_mem_fd = open(mem_path, O_RDONLY);
-                      if (g_mem_fd < 0) { free(buf); fclose(maps); return 0; }
+                      char mp[64];
+                      snprintf(mp, sizeof(mp), "/proc/%lu/mem", (unsigned long)g_pid);
+                      g_mem_fd = open(mp, O_RDONLY);
+                      if (g_mem_fd < 0) { free(buf); fclose(f); return 0; }
                   }
 
-                  const uintptr_t dictRange[] = {0x10, 0x14, 0x18, 0x1C, 0x20, 0x24, 0x28, 0x2C, 0x30, 0x34, 0x38};
-                  const uintptr_t countRange[] = {0x18, 0x1C, 0x20, 0x24, 0x28, 0x2C, 0x30};
-                  const uintptr_t entriesRange[] = {0x10, 0x14, 0x18, 0x1C, 0x20, 0x24, 0x28};
-                  const uintptr_t healthRange[] = {0x40, 0x44, 0x48, 0x4C, 0x50, 0x54, 0x58, 0x5C, 0x60, 0x64, 0x68};
-                  const uintptr_t mcRange[] = {0x60, 0x64, 0x68, 0x6C, 0x70, 0x74, 0x78, 0x7C, 0x80, 0x84};
+                  const uintptr_t dictRange[] = {0x10,0x14,0x18,0x1C,0x20,0x24,0x28,0x2C,0x30,0x34,0x38};
+                  const uintptr_t countRange[] = {0x18,0x1C,0x20,0x24,0x28,0x2C,0x30};
+                  const uintptr_t entriesRange[] = {0x10,0x14,0x18,0x1C,0x20,0x24,0x28};
+                  const uintptr_t healthRange[] = {0x40,0x44,0x48,0x4C,0x50,0x54,0x58,0x5C,0x60,0x64,0x68};
+                  const uintptr_t mcRange[] = {0x60,0x64,0x68,0x6C,0x70,0x74,0x78,0x7C,0x80,0x84};
+                  const uintptr_t teamRange[] = {0x50,0x54,0x58,0x5C,0x60,0x64,0x68};
+                  const uintptr_t posRange[] = {0x08,0x0C,0x10,0x14,0x18,0x1C,0x20};
 
-                  while (fgets(line, sizeof(line), maps)) {
+                  while (fgets(line, sizeof(line), f)) {
                       if (!strstr(line, "rw-p")) continue;
-                      if (strstr(line, "libil2cpp") || strstr(line, "libc.so") ||
-                          strstr(line, "libc-") || strstr(line, "dalvik") ||
-                          strstr(line, "boot")) continue;
-                      uintptr_t start = 0, end = 0;
-                      if (sscanf(line, "%lx-%lx", &start, &end) != 2) continue;
-                      size_t size = end - start;
-                      if (size < CHUNK || size > 64ULL * 1024 * 1024) continue;
-                      if (lseek(g_mem_fd, (off_t)start, SEEK_SET) < 0) continue;
+                      if (strstr(line, "libil2cpp") || strstr(line, "libc") ||
+                          strstr(line, "dalvik") || strstr(line, "boot")) continue;
+                      uintptr_t s = 0, e = 0;
+                      if (sscanf(line, "%lx-%lx", &s, &e) != 2) continue;
+                      size_t size = e - s;
+                      if (size < CH || size > 64ULL * 1024 * 1024) continue;
+                      if (lseek(g_mem_fd, (off_t)s, SEEK_SET) < 0) continue;
 
-                      for (uintptr_t off = 0; off + CHUNK <= size && !found; off += CHUNK) {
-                          ssize_t n = read(g_mem_fd, buf, CHUNK);
-                          if (n < (ssize_t)CHUNK) break;
+                      for (uintptr_t o = 0; o + CH <= size && !found; o += CH) {
+                          ssize_t n = read(g_mem_fd, buf, CH);
+                          if (n < (ssize_t)CH) break;
                           for (size_t i = 0; i + 8 <= (size_t)n; i += 8) {
-                              uintptr_t cand = *(uintptr_t*)(buf + i);
-                              if (!plausible_ptr(cand)) continue;
+                              uintptr_t c = *(uintptr_t*)(buf + i);
+                              if (!plausible(c)) continue;
 
                               for (int di = 0; di < 11 && !found; di++) {
-                                  uintptr_t dict = 0;
-                                  if (!read_mem(cand + dictRange[di], &dict, sizeof(dict))) continue;
-                                  if (!plausible_ptr(dict)) continue;
+                                  uintptr_t d = 0;
+                                  if (!read_mem(c + dictRange[di], &d, 8) || !plausible(d)) continue;
 
                                   for (int ci = 0; ci < 7 && !found; ci++) {
-                                      int count = 0;
-                                      if (!read_mem(dict + countRange[ci], &count, sizeof(count))) continue;
-                                      if (count < 1 || count > 64) continue;
+                                      int cnt = 0;
+                                      if (!read_mem(d + countRange[ci], &cnt, 4) || cnt < 1 || cnt > 64) continue;
 
                                       for (int ei = 0; ei < 7 && !found; ei++) {
-                                          uintptr_t entries = 0;
-                                          if (!read_mem(dict + entriesRange[ei], &entries, sizeof(entries))) continue;
-                                          if (!plausible_ptr(entries)) continue;
+                                          uintptr_t ent = 0;
+                                          if (!read_mem(d + entriesRange[ei], &ent, 8) || !plausible(ent)) continue;
 
                                           uintptr_t pc = 0;
-                                          if (!read_mem(entries + 0x10, &pc, sizeof(pc))) continue;
-                                          if (!plausible_ptr(pc)) continue;
+                                          if (!read_mem(ent + 0x10, &pc, 8) || !plausible(pc)) continue;
 
                                           for (int hi = 0; hi < 11 && !found; hi++) {
-                                              float health = 0;
-                                              if (!read_mem(pc + healthRange[hi], &health, sizeof(health))) continue;
-                                              if (health < 0.0f || health > 1000.0f) continue;
+                                              float hp = 0;
+                                              if (!read_mem(pc + healthRange[hi], &hp, 4)) continue;
+                                              if (hp < 0.0f || hp > 1000.0f) continue;
 
                                               for (int mi = 0; mi < 10 && !found; mi++) {
                                                   uintptr_t mc = 0;
-                                                  if (!read_mem(pc + mcRange[mi], &mc, sizeof(mc))) continue;
-                                                  if (!plausible_ptr(mc)) continue;
+                                                  if (!read_mem(pc + mcRange[mi], &mc, 8) || !plausible(mc)) continue;
 
-                                                  found = cand;
-                                                  OFF_PM_PLAYERS_DICT = dictRange[di];
-                                                  OFF_DICT_COUNT = countRange[ci];
-                                                  OFF_DICT_ENTRIES = entriesRange[ei];
-                                                  OFF_PC_HEALTH = healthRange[hi];
-                                                  OFF_PC_MOVEMENT = mcRange[mi];
-                                                  OFF_MC_POSITION = 0x10;
-                                                  OFF_PC_TEAM = 0x59;
-                                                  OFF_PC_TRANSFORM = 0;
-                                                  OFF_PC_PHOTON = 0;
-                                                  OFF_PM_LOCAL_PLAYER = 0;
-                                                  OFF_PP_NAME = 0;
-                                                  ENTRY_STRIDE = 0x18;
-                                                  LOGI("PM found @ 0x%lx dict=0x%lx count=0x%lx entries=0x%lx health=0x%lx mc=0x%lx",
-                                                       (unsigned long)found,
-                                                       (unsigned long)OFF_PM_PLAYERS_DICT,
-                                                       (unsigned long)OFF_DICT_COUNT,
-                                                       (unsigned long)OFF_DICT_ENTRIES,
-                                                       (unsigned long)OFF_PC_HEALTH,
-                                                       (unsigned long)OFF_PC_MOVEMENT);
-                                                  break;
+                                                  for (int ti = 0; ti < 7 && !found; ti++) {
+                                                      uint8_t tm = 0;
+                                                      if (!read_mem(pc + teamRange[ti], &tm, 1)) continue;
+                                                      if (tm > 2) continue;
+
+                                                      for (int pi = 0; pi < 7 && !found; pi++) {
+                                                          float pos[3];
+                                                          if (!read_mem(mc + posRange[pi], pos, 12)) continue;
+                                                          if (fabsf(pos[0]) > 100000 || fabsf(pos[1]) > 100000 || fabsf(pos[2]) > 100000) continue;
+
+                                                          found = c;
+                                                          OFF_PM_DICT = dictRange[di];
+                                                          OFF_DICT_COUNT = countRange[ci];
+                                                          OFF_DICT_ENTRIES = entriesRange[ei];
+                                                          OFF_PC_HEALTH = healthRange[hi];
+                                                          OFF_PC_MC = mcRange[mi];
+                                                          OFF_PC_TEAM = teamRange[ti];
+                                                          OFF_MC_POS = posRange[pi];
+                                                          ENTRY_STRIDE = 0x18;
+                                                          LOGI("PM found @ 0x%lx dict=0x%lx count=0x%lx entries=0x%lx health=0x%lx mc=0x%lx team=0x%lx pos=0x%lx",
+                                                               (unsigned long)found,
+                                                               (unsigned long)OFF_PM_DICT,
+                                                               (unsigned long)OFF_DICT_COUNT,
+                                                               (unsigned long)OFF_DICT_ENTRIES,
+                                                               (unsigned long)OFF_PC_HEALTH,
+                                                               (unsigned long)OFF_PC_MC,
+                                                               (unsigned long)OFF_PC_TEAM,
+                                                               (unsigned long)OFF_MC_POS);
+                                                          break;
+                                                      }
+                                                  }
                                               }
                                           }
                                       }
@@ -620,108 +315,77 @@ jobs:
                       }
                   }
                   free(buf);
-                  fclose(maps);
+                  fclose(f);
                   return found;
               }
 
-              void resolve_all_offsets() {
-                  OFF_PM_PLAYERS_DICT = FB_PM_PLAYERS_DICT;
-                  OFF_PM_LOCAL_PLAYER = 0;
-                  OFF_PC_TEAM         = FB_PC_TEAM;
-                  OFF_PC_HEALTH       = FB_PC_HEALTH;
-                  OFF_PC_MOVEMENT     = FB_PC_MOVEMENT;
-                  OFF_PC_TRANSFORM    = 0;
-                  OFF_PC_PHOTON       = 0;
-                  OFF_MC_POSITION     = FB_MC_POSITION;
-                  OFF_PP_NAME         = 0;
-                  OFF_DICT_ENTRIES    = FB_DICT_ENTRIES;
-                  OFF_DICT_COUNT      = FB_DICT_COUNT;
-                  ENTRY_STRIDE        = 0x18;
-                  g_initialized = true;
-                  LOGI("offsets loaded (fallback)");
+              bool world_to_screen(float wx, float wy, float wz, float* sx, float* sy) {
+                  float w = g_viewProj[3]*wx + g_viewProj[7]*wy + g_viewProj[11]*wz + g_viewProj[15];
+                  if (fabsf(w) < 0.01f) return false;
+                  float nx = (g_viewProj[0]*wx + g_viewProj[4]*wy + g_viewProj[8]*wz + g_viewProj[12]) / w;
+                  float ny = (g_viewProj[1]*wx + g_viewProj[5]*wy + g_viewProj[9]*wz + g_viewProj[13]) / w;
+                  *sx = (nx * 0.5f + 0.5f) * g_width;
+                  *sy = (1.0f - (ny * 0.5f + 0.5f)) * g_height;
+                  return true;
               }
 
-              uintptr_t g_player_manager = 0;
-              bool g_pm_cached = false;
-              uint64_t g_last_scan_ms = 0;
-
-              uintptr_t get_player_manager() {
-                  if (g_pm_cached) {
-                      uintptr_t dict = 0;
-                      if (read_mem(g_player_manager + OFF_PM_PLAYERS_DICT, &dict, sizeof(dict)) &&
-                          plausible_ptr(dict)) return g_player_manager;
-                      g_pm_cached = false;
-                  }
-                  uint64_t now = now_ms();
-                  if (now - g_last_scan_ms < 5000) return 0;
-                  g_last_scan_ms = now;
-                  uintptr_t pm = scan_for_player_manager();
-                  if (pm) { g_player_manager = pm; g_pm_cached = true; }
-                  return pm;
-              }
-
+              // Поиск Camera по трём float (nearClipPlane, farClipPlane, fieldOfView)
               bool looks_like_camera(uintptr_t addr) {
-                  float nearClip = 0, farClip = 0, fov = 0;
-                  if (!read_mem(addr + 0x0, &nearClip, 4)) return false;
-                  if (!read_mem(addr + 0x4, &farClip, 4)) return false;
+                  float nc = 0, fc = 0, fov = 0;
+                  if (!read_mem(addr + 0x0, &nc, 4)) return false;
+                  if (!read_mem(addr + 0x4, &fc, 4)) return false;
                   if (!read_mem(addr + 0x8, &fov, 4)) return false;
-                  if (nearClip < 0.01f || nearClip > 10.0f) return false;
-                  if (farClip < 50.0f || farClip > 10000.0f) return false;
+                  if (nc < 0.01f || nc > 10.0f) return false;
+                  if (fc < 50.0f || fc > 10000.0f) return false;
                   if (fov < 20.0f || fov > 150.0f) return false;
                   return true;
               }
 
-              uintptr_t scan_for_camera() {
-                  char maps_path[64];
-                  snprintf(maps_path, sizeof(maps_path), "/proc/%lu/maps", (unsigned long)g_pid);
-                  FILE* maps = fopen(maps_path, "r");
-                  if (!maps) return 0;
+              uintptr_t scan_camera() {
+                  char path[64];
+                  snprintf(path, sizeof(path), "/proc/%lu/maps", (unsigned long)g_pid);
+                  FILE* f = fopen(path, "r");
+                  if (!f) return 0;
                   char line[512];
                   uintptr_t found = 0;
-                  const size_t CHUNK = 0x1000;
-                  uint8_t* buf = (uint8_t*)malloc(CHUNK);
-                  if (!buf) { fclose(maps); return 0; }
-
+                  const size_t CH = 0x1000;
+                  uint8_t* buf = (uint8_t*)malloc(CH);
+                  if (!buf) { fclose(f); return 0; }
                   if (g_mem_fd < 0) {
-                      char mem_path[64];
-                      snprintf(mem_path, sizeof(mem_path), "/proc/%lu/mem", (unsigned long)g_pid);
-                      g_mem_fd = open(mem_path, O_RDONLY);
-                      if (g_mem_fd < 0) { free(buf); fclose(maps); return 0; }
+                      char mp[64];
+                      snprintf(mp, sizeof(mp), "/proc/%lu/mem", (unsigned long)g_pid);
+                      g_mem_fd = open(mp, O_RDONLY);
+                      if (g_mem_fd < 0) { free(buf); fclose(f); return 0; }
                   }
-
-                  while (fgets(line, sizeof(line), maps)) {
+                  while (fgets(line, sizeof(line), f)) {
                       if (!strstr(line, "rw-p")) continue;
                       if (strstr(line, "libil2cpp") || strstr(line, "libc") ||
                           strstr(line, "dalvik") || strstr(line, "boot")) continue;
-                      uintptr_t start = 0, end = 0;
-                      if (sscanf(line, "%lx-%lx", &start, &end) != 2) continue;
-                      size_t size = end - start;
-                      if (size < CHUNK || size > 64ULL * 1024 * 1024) continue;
-                      if (lseek(g_mem_fd, (off_t)start, SEEK_SET) < 0) continue;
-
-                      for (uintptr_t off = 0; off + CHUNK <= size && !found; off += CHUNK) {
-                          ssize_t n = read(g_mem_fd, buf, CHUNK);
-                          if (n < (ssize_t)CHUNK) break;
+                      uintptr_t s = 0, e = 0;
+                      if (sscanf(line, "%lx-%lx", &s, &e) != 2) continue;
+                      size_t size = e - s;
+                      if (size < CH || size > 64ULL * 1024 * 1024) continue;
+                      if (lseek(g_mem_fd, (off_t)s, SEEK_SET) < 0) continue;
+                      for (uintptr_t o = 0; o + CH <= size && !found; o += CH) {
+                          ssize_t n = read(g_mem_fd, buf, CH);
+                          if (n < (ssize_t)CH) break;
                           for (size_t i = 0; i + 12 <= (size_t)n; i += 4) {
-                              float nearClip = *(float*)(buf + i);
-                              float farClip = *(float*)(buf + i + 4);
+                              float nc = *(float*)(buf + i);
+                              float fc = *(float*)(buf + i + 4);
                               float fov = *(float*)(buf + i + 8);
-                              if (nearClip < 0.01f || nearClip > 10.0f) continue;
-                              if (farClip < 50.0f || farClip > 10000.0f) continue;
+                              if (nc < 0.01f || nc > 10.0f) continue;
+                              if (fc < 50.0f || fc > 10000.0f) continue;
                               if (fov < 20.0f || fov > 150.0f) continue;
-                              if (looks_like_camera(start + off + i)) {
-                                  found = start + off + i;
-                                  break;
-                              }
+                              if (looks_like_camera(s + o + i)) { found = s + o + i; break; }
                           }
                       }
                   }
                   free(buf);
-                  fclose(maps);
+                  fclose(f);
                   return found;
               }
 
-              bool read_matrix_from_camera(uintptr_t cam, float* out) {
+              bool read_matrix(uintptr_t cam, float* out) {
                   for (uintptr_t off = 0; off < 0x200; off += 4) {
                       float m[16];
                       if (!read_mem(cam + off, m, sizeof(m))) continue;
@@ -735,310 +399,227 @@ jobs:
                   return false;
               }
 
-              bool update_view_proj() {
-                  if (g_camera_cached && g_camera_instance) {
-                      float m[16];
-                      if (read_matrix_from_camera(g_camera_instance, m)) {
-                          memcpy(g_viewProj, m, sizeof(m));
-                          return true;
-                      }
-                      g_camera_cached = false;
-                  }
-                  uintptr_t cam = scan_for_camera();
-                  if (!cam) return false;
-                  g_camera_instance = cam;
-                  g_camera_cached = true;
-                  LOGI("Camera @ 0x%lx", (unsigned long)cam);
-                  float m[16];
-                  if (read_matrix_from_camera(cam, m)) {
-                      memcpy(g_viewProj, m, sizeof(m));
-                      return true;
-                  }
-                  return false;
-              }
-
-              bool world_to_screen(float wx, float wy, float wz, float* sx, float* sy) {
-                  float x = wx, y = wy, z = wz;
-                  float w = g_viewProj[3]*x + g_viewProj[7]*y + g_viewProj[11]*z + g_viewProj[15];
-                  if (fabsf(w) < 0.01f) return false;
-                  float nx = (g_viewProj[0]*x + g_viewProj[4]*y + g_viewProj[8]*z + g_viewProj[12]) / w;
-                  float ny = (g_viewProj[1]*x + g_viewProj[5]*y + g_viewProj[9]*z + g_viewProj[13]) / w;
-                  *sx = (nx * 0.5f + 0.5f) * g_width;
-                  *sy = (1.0f - (ny * 0.5f + 0.5f)) * g_height;
-                  return true;
-              }
-
               const char* VS =
-                  "attribute vec3 aPos;\n"
-                  "attribute vec4 aColor;\n"
-                  "uniform vec2 uRes;\n"
-                  "varying vec4 vColor;\n"
-                  "void main() {\n"
-                  "  vec2 p = aPos.xy / uRes * 2.0 - 1.0;\n"
-                  "  gl_Position = vec4(p.x, -p.y, 0.0, 1.0);\n"
-                  "  vColor = aColor;\n"
-                  "}\n";
-
+                  "attribute vec3 aPos; attribute vec4 aColor; uniform vec2 uRes; varying vec4 vColor;"
+                  "void main(){ vec2 p = aPos.xy / uRes * 2.0 - 1.0; gl_Position = vec4(p.x, -p.y, 0.0, 1.0); vColor = aColor; }";
               const char* FS =
-                  "precision mediump float;\n"
-                  "varying vec4 vColor;\n"
-                  "void main() { gl_FragColor = vColor; }\n";
+                  "precision mediump float; varying vec4 vColor; void main(){ gl_FragColor = vColor; }";
 
-              GLuint compile(GLenum type, const char* src) {
-                  GLuint s = glCreateShader(type);
-                  glShaderSource(s, 1, &src, nullptr);
-                  glCompileShader(s);
-                  GLint ok = 0;
-                  glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-                  if (!ok) {
-                      char log[512];
-                      glGetShaderInfoLog(s, sizeof(log), nullptr, log);
-                      LOGI("shader err: %s", log);
-                  }
-                  return s;
+              GLuint sh(GLenum t, const char* s) {
+                  GLuint x = glCreateShader(t); glShaderSource(x, 1, &s, nullptr); glCompileShader(x); return x;
               }
 
               void init_gl() {
-                  GLuint vs = compile(GL_VERTEX_SHADER, VS);
-                  GLuint fs = compile(GL_FRAGMENT_SHADER, FS);
+                  GLuint v = sh(GL_VERTEX_SHADER, VS), f = sh(GL_FRAGMENT_SHADER, FS);
                   g_program = glCreateProgram();
-                  glAttachShader(g_program, vs);
-                  glAttachShader(g_program, fs);
-                  glLinkProgram(g_program);
-                  glDeleteShader(vs);
-                  glDeleteShader(fs);
+                  glAttachShader(g_program, v); glAttachShader(g_program, f); glLinkProgram(g_program);
+                  glDeleteShader(v); glDeleteShader(f);
                   g_attrPos = glGetAttribLocation(g_program, "aPos");
                   g_colorLoc = glGetAttribLocation(g_program, "aColor");
                   g_resLoc = glGetUniformLocation(g_program, "uRes");
                   glGenBuffers(1, &g_vbo);
-                  LOGI("GL initialized");
               }
 
-              struct Vertex { float x, y, z; float r, g, b, a; };
+              struct V { float x, y, z, r, g, b, a; };
 
-              void draw_rect(float x, float y, float w, float h, float r, float g, float b, float a) {
-                  Vertex v[6] = {
-                      {x, y, 0, r,g,b,a}, {x+w, y, 0, r,g,b,a}, {x, y+h, 0, r,g,b,a},
-                      {x+w, y, 0, r,g,b,a}, {x+w, y+h, 0, r,g,b,a}, {x, y+h, 0, r,g,b,a}
-                  };
+              void rect(float x, float y, float w, float h, float r, float g, float b, float a) {
+                  V v[6] = {{x,y,0,r,g,b,a},{x+w,y,0,r,g,b,a},{x,y+h,0,r,g,b,a},
+                            {x+w,y,0,r,g,b,a},{x+w,y+h,0,r,g,b,a},{x,y+h,0,r,g,b,a}};
                   glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_DYNAMIC_DRAW);
                   glDrawArrays(GL_TRIANGLES, 0, 6);
               }
 
-              void draw_line(float x1, float y1, float x2, float y2, float r, float g, float b, float a) {
-                  float dx = x2 - x1, dy = y2 - y1;
-                  float len = sqrtf(dx*dx + dy*dy);
+              void line(float x1, float y1, float x2, float y2, float r, float g, float b, float a) {
+                  float dx = x2-x1, dy = y2-y1, len = sqrtf(dx*dx+dy*dy);
                   if (len < 1e-3f) return;
-                  float nx = -dy / len * 1.5f;
-                  float ny = dx / len * 1.5f;
-                  Vertex v[6] = {
-                      {x1+nx, y1+ny, 0, r,g,b,a}, {x1-nx, y1-ny, 0, r,g,b,a}, {x2+nx, y2+ny, 0, r,g,b,a},
-                      {x1-nx, y1-ny, 0, r,g,b,a}, {x2-nx, y2-ny, 0, r,g,b,a}, {x2+nx, y2+ny, 0, r,g,b,a}
-                  };
+                  float nx = -dy/len*1.5f, ny = dx/len*1.5f;
+                  V v[6] = {{x1+nx,y1+ny,0,r,g,b,a},{x1-nx,y1-ny,0,r,g,b,a},{x2+nx,y2+ny,0,r,g,b,a},
+                            {x1-nx,y1-ny,0,r,g,b,a},{x2-nx,y2-ny,0,r,g,b,a},{x2+nx,y2+ny,0,r,g,b,a}};
                   glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_DYNAMIC_DRAW);
                   glDrawArrays(GL_TRIANGLES, 0, 6);
               }
 
-              void render_esp() {
-                  if (!g_enabled || !g_initialized) return;
-                  if (g_display == EGL_NO_DISPLAY || g_surface == EGL_NO_SURFACE) return;
-
+              void render() {
+                  if (!g_enabled || !g_initialized || g_display == EGL_NO_DISPLAY) return;
                   eglMakeCurrent(g_display, g_surface, g_surface, g_context);
                   glViewport(0, 0, g_width, g_height);
-                  glClearColor(0, 0, 0, 0);
-                  glClear(GL_COLOR_BUFFER_BIT);
-
+                  glClearColor(0,0,0,0); glClear(GL_COLOR_BUFFER_BIT);
                   glUseProgram(g_program);
                   glUniform2f(g_resLoc, (float)g_width, (float)g_height);
                   glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
-                  glEnableVertexAttribArray(g_attrPos);
-                  glEnableVertexAttribArray(g_colorLoc);
-                  glVertexAttribPointer(g_attrPos, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)0);
-                  glVertexAttribPointer(g_colorLoc, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)(3*sizeof(float)));
+                  glEnableVertexAttribArray(g_attrPos); glEnableVertexAttribArray(g_colorLoc);
+                  glVertexAttribPointer(g_attrPos, 3, GL_FLOAT, GL_FALSE, sizeof(V), (void*)0);
+                  glVertexAttribPointer(g_colorLoc, 4, GL_FLOAT, GL_FALSE, sizeof(V), (void*)(3*sizeof(float)));
+                  glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
-                  glEnable(GL_BLEND);
-                  glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-                  update_view_proj();
-
-                  uintptr_t pm = get_player_manager();
-                  if (pm) {
-                      uintptr_t dict = 0;
-                      read_mem(pm + OFF_PM_PLAYERS_DICT, &dict, sizeof(dict));
-                      if (plausible_ptr(dict)) {
-                          int count = 0;
-                          read_mem(dict + OFF_DICT_COUNT, &count, sizeof(count));
-                          uintptr_t entries = 0;
-                          read_mem(dict + OFF_DICT_ENTRIES, &entries, sizeof(entries));
-                          if (plausible_ptr(entries) && count > 0 && count <= 64) {
-                              for (int i = 0; i < count; i++) {
-                                  uintptr_t entry = entries + i * ENTRY_STRIDE;
-                                  uintptr_t pc = 0;
-                                  read_mem(entry + 0x10, &pc, sizeof(pc));
-                                  if (!plausible_ptr(pc)) continue;
-                                  uint8_t team = 0;
-                                  float health = 0;
-                                  uintptr_t mc = 0;
-                                  read_mem(pc + OFF_PC_TEAM, &team, 1);
-                                  read_mem(pc + OFF_PC_HEALTH, &health, sizeof(health));
-                                  read_mem(pc + OFF_PC_MOVEMENT, &mc, sizeof(mc));
-                                  if (!plausible_ptr(mc) || health <= 0.0f) continue;
-                                  float pos[3];
-                                  read_mem(mc + OFF_MC_POSITION, pos, sizeof(pos));
+                  if (!g_pm_cached) {
+                      uint64_t now = now_ms();
+                      if (now - g_last_scan_ms > 5000) {
+                          g_last_scan_ms = now;
+                          g_pm = scan_pm();
+                          if (g_pm) g_pm_cached = true;
+                      }
+                  }
+                  if (g_pm_cached && g_pm) {
+                      uintptr_t d = 0;
+                      read_mem(g_pm + OFF_PM_DICT, &d, 8);
+                      if (plausible(d)) {
+                          int cnt = 0; read_mem(d + OFF_DICT_COUNT, &cnt, 4);
+                          uintptr_t ent = 0; read_mem(d + OFF_DICT_ENTRIES, &ent, 8);
+                          if (plausible(ent) && cnt > 0 && cnt <= 64) {
+                              for (int i = 0; i < cnt; i++) {
+                                  uintptr_t pc = 0; read_mem(ent + i*ENTRY_STRIDE + 0x10, &pc, 8);
+                                  if (!plausible(pc)) continue;
+                                  float hp = 0; read_mem(pc + OFF_PC_HEALTH, &hp, 4);
+                                  uintptr_t mc = 0; read_mem(pc + OFF_PC_MC, &mc, 8);
+                                  if (!plausible(mc) || hp <= 0) continue;
+                                  float pos[3]; read_mem(mc + OFF_MC_POS, pos, 12);
                                   float sx, sy;
                                   if (!world_to_screen(pos[0], pos[1], pos[2], &sx, &sy)) continue;
-
-                                  if (g_box) {
-                                      float bw = 60, bh = 120;
-                                      draw_rect(sx - bw/2, sy - bh, bw, bh, 1.0f, 0.0f, 0.0f, 0.9f);
-                                  }
-                                  if (g_line) {
-                                      draw_line(g_width/2.0f, (float)g_height, sx, sy, 0.0f, 1.0f, 0.0f, 0.9f);
-                                  }
+                                  if (g_box) rect(sx-30, sy-120, 60, 120, 1,0,0,0.9f);
+                                  if (g_line) line(g_width/2.0f, (float)g_height, sx, sy, 0,1,0,0.9f);
                               }
                           }
                       }
                   }
-
-                  glDisableVertexAttribArray(g_attrPos);
-                  glDisableVertexAttribArray(g_colorLoc);
+                  glDisableVertexAttribArray(g_attrPos); glDisableVertexAttribArray(g_colorLoc);
                   eglSwapBuffers(g_display, g_surface);
               }
 
               void* render_thread(void*) {
-                  while (g_running) {
-                      render_esp();
-                      usleep(16000);
-                  }
+                  while (g_running) { render(); usleep(16000); }
                   return nullptr;
               }
           }
 
           extern "C" JNIEXPORT void JNICALL
-          Java_com_bulba_dlc_BulbaDLC_1all_00024EspBridge_onSurfaceCreated(JNIEnv* env, jclass, jobject holder) {
-              std::lock_guard<std::mutex> lk(g_mtx);
-              jclass cls = env->GetObjectClass(holder);
-              jmethodID mid = env->GetMethodID(cls, "getSurface", "()Landroid/view/Surface;");
-              jobject surface = env->CallObjectMethod(holder, mid);
-              g_window = ANativeWindow_fromSurface(env, surface);
-              if (!g_window) { LOGI("ANativeWindow null"); return; }
-              g_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-              eglInitialize(g_display, nullptr, nullptr);
-              const EGLint configAttribs[] = {
-                  EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-                  EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
-                  EGL_NONE
-              };
-              EGLConfig config; EGLint numConfigs;
-              eglChooseConfig(g_display, configAttribs, &config, 1, &numConfigs);
-              const EGLint ctxAttribs[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
-              g_context = eglCreateContext(g_display, config, EGL_NO_CONTEXT, ctxAttribs);
-              g_surface = eglCreateWindowSurface(g_display, config, g_window, nullptr);
-              eglMakeCurrent(g_display, g_surface, g_surface, g_context);
-              init_gl();
-              LOGI("surface created");
-          }
-
-          extern "C" JNIEXPORT void JNICALL
-          Java_com_bulba_dlc_BulbaDLC_1all_00024EspBridge_onSurfaceChanged(JNIEnv*, jclass, jint w, jint h) {
-              std::lock_guard<std::mutex> lk(g_mtx);
-              g_width = w; g_height = h;
-              LOGI("surface %dx%d", w, h);
-          }
-
-          extern "C" JNIEXPORT void JNICALL
-          Java_com_bulba_dlc_BulbaDLC_1all_00024EspBridge_onSurfaceDestroyed(JNIEnv*, jclass) {
-              std::lock_guard<std::mutex> lk(g_mtx);
-              if (g_display != EGL_NO_DISPLAY) {
-                  eglMakeCurrent(g_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-                  if (g_surface != EGL_NO_SURFACE) eglDestroySurface(g_display, g_surface);
-                  if (g_context != EGL_NO_CONTEXT) eglDestroyContext(g_display, g_context);
-                  eglTerminate(g_display);
-                  g_display = EGL_NO_DISPLAY;
-                  g_surface = EGL_NO_SURFACE;
-                  g_context = EGL_NO_CONTEXT;
-              }
-              if (g_window) { ANativeWindow_release(g_window); g_window = nullptr; }
-              LOGI("surface destroyed");
-          }
-
-          extern "C" JNIEXPORT void JNICALL
-          Java_com_bulba_dlc_BulbaDLC_1all_00024EspBridge_renderFrame(JNIEnv*, jclass) {
-              render_esp();
-          }
-
-          extern "C" JNIEXPORT void JNICALL
-          Java_com_bulba_dlc_BulbaDLC_1all_00024EspBridge_setGamePid(JNIEnv*, jclass, jint pid) {
-              std::lock_guard<std::mutex> lk(g_mtx);
-              g_pid = (uintptr_t)pid;
-              g_pm_cached = false;
-              g_player_manager = 0;
-              g_last_scan_ms = 0;
-              g_camera_cached = false;
-              g_camera_instance = 0;
-              if (g_mem_fd >= 0) { close(g_mem_fd); g_mem_fd = -1; }
-              LOGI("game pid set to %d", pid);
-          }
-
-          extern "C" JNIEXPORT void JNICALL
-          Java_com_bulba_dlc_BulbaDLC_1all_00024EspBridge_start(JNIEnv*, jclass) {
-              std::lock_guard<std::mutex> lk(g_mtx);
-              if (g_running) return;
+          Java_com_bulba_mod_BulbaNative_start(JNIEnv*, jclass) {
+              g_pid = (uintptr_t)getpid();
               g_running = true;
-              resolve_all_offsets();
-              pthread_t th;
-              pthread_create(&th, nullptr, render_thread, nullptr);
-              pthread_detach(th);
-              LOGI("esp started, pid=%lu", (unsigned long)g_pid);
+              g_initialized = true;
+              pthread_t th; pthread_create(&th, nullptr, render_thread, nullptr); pthread_detach(th);
+              LOGI("Bulba mod started, pid=%lu", (unsigned long)g_pid);
           }
 
           extern "C" JNIEXPORT void JNICALL
-          Java_com_bulba_dlc_BulbaDLC_1all_00024EspBridge_stop(JNIEnv*, jclass) {
-              std::lock_guard<std::mutex> lk(g_mtx);
+          Java_com_bulba_mod_BulbaNative_stop(JNIEnv*, jclass) {
               g_running = false; g_enabled = false; g_line = false; g_box = false;
-              LOGI("esp stopped");
           }
 
           extern "C" JNIEXPORT void JNICALL
-          Java_com_bulba_dlc_BulbaDLC_1all_00024EspBridge_setEnabled(JNIEnv*, jclass, jboolean on) {
-              std::lock_guard<std::mutex> lk(g_mtx);
-              if (!on && (g_line || g_box)) return;
+          Java_com_bulba_mod_BulbaNative_setEnabled(JNIEnv*, jclass, jboolean on) {
               g_enabled = on;
           }
 
           extern "C" JNIEXPORT void JNICALL
-          Java_com_bulba_dlc_BulbaDLC_1all_00024EspBridge_setLine(JNIEnv*, jclass, jboolean on) {
-              std::lock_guard<std::mutex> lk(g_mtx);
-              if (on && !g_enabled) return;
-              g_line = on;
+          Java_com_bulba_mod_BulbaNative_setLine(JNIEnv*, jclass, jboolean on) {
+              if (on && g_enabled) g_line = on;
           }
 
           extern "C" JNIEXPORT void JNICALL
-          Java_com_bulba_dlc_BulbaDLC_1all_00024EspBridge_setBox(JNIEnv*, jclass, jboolean on) {
-              std::lock_guard<std::mutex> lk(g_mtx);
-              if (on && !g_enabled) return;
-              g_box = on;
+          Java_com_bulba_mod_BulbaNative_setBox(JNIEnv*, jclass, jboolean on) {
+              if (on && g_enabled) g_box = on;
           }
 
-          extern "C" JNIEXPORT jboolean JNICALL
-          Java_com_bulba_dlc_BulbaDLC_1all_00024EspBridge_isEnabled(JNIEnv*, jclass) {
-              std::lock_guard<std::mutex> lk(g_mtx);
-              return g_enabled;
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_bulba_mod_BulbaNative_onSurfaceCreated(JNIEnv* env, jclass, jobject holder) {
+              jclass cls = env->GetObjectClass(holder);
+              jmethodID mid = env->GetMethodID(cls, "getSurface", "()Landroid/view/Surface;");
+              jobject surface = env->CallObjectMethod(holder, mid);
+              g_window = ANativeWindow_fromSurface(env, surface);
+              g_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+              eglInitialize(g_display, nullptr, nullptr);
+              const EGLint ca[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+                  EGL_RED_SIZE,8,EGL_GREEN_SIZE,8,EGL_BLUE_SIZE,8,EGL_ALPHA_SIZE,8,EGL_NONE};
+              EGLConfig cfg; EGLint nc;
+              eglChooseConfig(g_display, ca, &cfg, 1, &nc);
+              const EGLint ctxa[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+              g_context = eglCreateContext(g_display, cfg, EGL_NO_CONTEXT, ctxa);
+              g_surface = eglCreateWindowSurface(g_display, cfg, g_window, nullptr);
+              eglMakeCurrent(g_display, g_surface, g_surface, g_context);
+              init_gl();
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_bulba_mod_BulbaNative_onSurfaceChanged(JNIEnv*, jclass, jint w, jint h) {
+              g_width = w; g_height = h;
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_bulba_mod_BulbaNative_onSurfaceDestroyed(JNIEnv*, jclass) {}
+          EOF
+
+          cat > mod/src/main/java/com/bulba/mod/BulbaNative.java <<'EOF'
+          package com.bulba.mod;
+          import android.view.SurfaceHolder;
+          public class BulbaNative {
+              static { System.loadLibrary("bulba_menu"); }
+              public static native void start();
+              public static native void stop();
+              public static native void setEnabled(boolean on);
+              public static native void setLine(boolean on);
+              public static native void setBox(boolean on);
+              public static native void onSurfaceCreated(SurfaceHolder h);
+              public static native void onSurfaceChanged(int w, int h);
+              public static native void onSurfaceDestroyed();
           }
           EOF
 
-      - name: Generate Gradle wrapper if missing
+      - name: Build native library
         run: |
-          if [ ! -f gradlew ]; then
-            gradle wrapper --gradle-version 8.5
+          cd mod
+          gradle assembleRelease --no-daemon
+          find . -name "libbulba_menu.so" -exec cp {} ../libbulba_menu.so \;
+          ls -la ../libbulba_menu.so
+
+      - name: Patch APK
+        run: |
+          mkdir -p work
+          cd work
+          unzip -o ../apk/base.apk
+          mkdir -p lib/arm64-v8a
+          cp ../libbulba_menu.so lib/arm64-v8a/
+
+          cd ..
+          apktool d apk/base.apk -o decoded -f || true
+
+          SMALI_DIR=$(find decoded -type d -name "smali*" | head -1)
+          if [ -n "$SMALI_DIR" ]; then
+            MAIN=$(find "$SMALI_DIR" -name "MainActivity.smali" | head -1)
+            if [ -n "$MAIN" ]; then
+              python3 -c "
+          p = '$MAIN'
+          s = open(p).read()
+          if 'libbulba_menu' not in s:
+              lines = s.split('\n')
+              for i, l in enumerate(lines):
+                  if l.startswith('.class'):
+                      lines.insert(i+1, '\n.method static constructor <clinit>()V\n    .locals 1\n    const-string v0, \"bulba_menu\"\n    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V\n    return-void\n.end method\n')
+                      break
+              open(p, 'w').write('\n'.join(lines))
+              print('Patched MainActivity')
+          else:
+              print('libbulba_menu already present')
+          " || true
+            fi
           fi
-          chmod +x gradlew
 
-      - name: Build APK
-        run: ./gradlew assembleDebug --no-daemon
+          apktool b decoded -o patched.apk || true
 
-      - name: Upload APK
+          if [ ! -f patched.apk ]; then
+            cp apk/base.apk patched.apk
+            cd work
+            zip -r ../patched.apk lib/arm64-v8a/libbulba_menu.so
+            cd ..
+          fi
+
+          zipalign -v -p 4 patched.apk aligned.apk
+          keytool -genkey -v -keystore debug.keystore -alias debug -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Debug" 2>/dev/null || true
+          apksigner sign --ks debug.keystore --ks-pass pass:android --key-pass pass:android --out StandLeo_Bulba.apk aligned.apk
+          ls -la StandLeo_Bulba.apk
+
+      - name: Upload patched APK
         uses: actions/upload-artifact@v4
         with:
-          name: bulba-dlc-debug
-          path: app/build/outputs/apk/debug/*.apk
+          name: StandLeo-Lite-Bulba
+          path: StandLeo_Bulba.apk
